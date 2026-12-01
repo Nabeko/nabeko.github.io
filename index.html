@@ -128,6 +128,11 @@
 <!-- 資料檔改為按需動態載入（見 js/app.js loadLevelData），首頁不再一次灌入全部單字 -->
 
 <!-- 程式邏輯 -->
+<script>
+  // 讓 app.js 動態載入的單字資料檔(data/words/*.js)改用絕對路徑，
+  // 因為本頁部署在 nabeko.github.io 根目錄，相對路徑會解析錯誤網域導致「載入中」卡住。
+  window.EV_BASE = 'https://nabeko.github.io/english-vocabulary/';
+</script>
 <script src="https://nabeko.github.io/english-vocabulary/data/bold-overrides.js"></script>
 <script src="https://nabeko.github.io/english-vocabulary/js/battle-art.js"></script>
 <script src="https://nabeko.github.io/english-vocabulary/js/game-engine.js"></script>
@@ -148,4 +153,3 @@
 </script>
 </body>
 </html>
-
