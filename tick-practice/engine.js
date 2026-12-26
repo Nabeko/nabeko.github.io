@@ -369,6 +369,68 @@
     else { d.t2 = tMs; d.p2 = price; }
     return true;
   }
+  /* v7 grab picking (bug fix: 「線畫好之後，就不能移動了」). v6 only
+     grabbed drawings in cursor mode with a 14px tolerance, but after
+     drawing the tool stays in hline/trend mode, so dragging the line
+     just panned the chart (and a tap added another line); a finger
+     landing 20px off the line also missed. Now picking is in PIXELS
+     with generous touch targets, mode-independent (app calls this in
+     every tool mode; a tap that doesn't drag still draws/places):
+       order line / drawing body: 24px, trend endpoint: 28px.
+     Nearest candidate wins; order lines win ties and win whenever they
+     are closer, so bracket dragging is never stolen by a drawing.
+     Returns {kind:'order',line,distPx} | {kind:'drawing',id,endpoint,
+     distPx} | null (null = empty chart: pan / tap action). */
+  var GRAB_TOL_PX = 24, ENDPOINT_TOL_PX = 28;
+  function drawingPixelDistance(d, view, x, y) {
+    var a = dataToView(view, d.kind === 'hline' ? view.tMin : d.t1, d.kind === 'hline' ? d.p : d.p1);
+    if (d.kind === 'hline') return Math.abs(a.y - y);
+    var b = dataToView(view, d.t2, d.p2);
+    // segment extended as ray beyond second point (same as rendering)
+    var dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+    var u = len2 > 0 ? ((x - a.x) * dx + (y - a.y) * dy) / len2 : 0;
+    if (u < 0) u = 0;
+    return Math.hypot(x - (a.x + u * dx), y - (a.y + u * dy));
+  }
+  function pickGrabTarget(drawings, orderLines, view, x, y) {
+    if (x < 0 || x > view.plotW || y < 0 || y > view.plotH) return null;
+    var best = null;
+    var consider = function (cand) {
+      if (!best || cand.distPx < best.distPx ||
+          (cand.distPx === best.distPx && cand.kind === 'order')) best = cand;
+    };
+    (orderLines || []).forEach(function (L) {
+      if (L.kind === 'entry') return;
+      var dist = Math.abs(dataToView(view, view.tMin, L.price).y - y);
+      if (dist <= GRAB_TOL_PX) consider({ kind: 'order', line: L, distPx: dist });
+    });
+    (drawings || []).forEach(function (d) {
+      var body = drawingPixelDistance(d, view, x, y);
+      var endpoint = 0, eff = body;
+      if (d.kind === 'trend') {
+        var a = dataToView(view, d.t1, d.p1), b = dataToView(view, d.t2, d.p2);
+        var d1 = Math.hypot(a.x - x, a.y - y), d2 = Math.hypot(b.x - x, b.y - y);
+        if (Math.min(d1, d2) <= ENDPOINT_TOL_PX) {
+          endpoint = d1 <= d2 ? 1 : 2;
+          eff = Math.min(body, Math.min(d1, d2));
+        }
+      }
+      if (body <= GRAB_TOL_PX || endpoint)
+        consider({ kind: 'drawing', id: d.id, endpoint: endpoint, distPx: eff });
+    });
+    return best;
+  }
+  /* Apply a drag delta to a copy of the original drawing (grab offset is
+     preserved, the line doesn't jump to the finger). Endpoint drags move
+     only that endpoint, also by delta. */
+  function applyDrawingDrag(orig, endpoint, dtMs, dPrice) {
+    var d = JSON.parse(JSON.stringify(orig));
+    if (endpoint && d.kind === 'trend') {
+      if (endpoint === 1) { d.t1 += dtMs; d.p1 += dPrice; }
+      else { d.t2 += dtMs; d.p2 += dPrice; }
+    } else moveDrawing(d, dtMs, dPrice);
+    return d;
+  }
   function serializeDrawings(drawings) {
     return JSON.stringify(drawings.map(function (d) {
       return d.kind === 'hline'
@@ -455,6 +517,9 @@
     makeHLine: makeHLine, makeTrend: makeTrend, trendPriceAt: trendPriceAt,
     hitDrawing: hitDrawing, moveDrawing: moveDrawing,
     moveTrendEndpoint: moveTrendEndpoint,
+    pickGrabTarget: pickGrabTarget, applyDrawingDrag: applyDrawingDrag,
+    drawingPixelDistance: drawingPixelDistance,
+    GRAB_TOL_PX: GRAB_TOL_PX, ENDPOINT_TOL_PX: ENDPOINT_TOL_PX,
     serializeDrawings: serializeDrawings, deserializeDrawings: deserializeDrawings,
     dataToView: dataToView, viewToData: viewToData,
     defaultSpanMs: defaultSpanMs, tfSwitchView: tfSwitchView,

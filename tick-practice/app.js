@@ -1,12 +1,14 @@
 'use strict';
-/* Tick replay practice app v6 (drawing tools, lines in data coordinates;
+/* Tick replay practice app v7 (drawing tools, lines in data coordinates;
    v6 fix: drawings no longer pin the price auto-scale, TF switch resets
-   to a sensible span so M5 after H1 drawing zooms normally)
+   to a sensible span; v7 fix: drawn lines grabbable by direct drag in
+   ANY tool mode with 24px/28px touch targets — v6 only grabbed in
+   cursor mode at 14px, so right after drawing a drag just panned)
    shown identically on M1/M5/M15/H1). Data: Dukascopy CFD bid ticks (not CME).
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '6';
+const VERSION = '7';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -40,12 +42,12 @@ function selectedDrawing() { return drawings.find(d => d.id === selectedDrawingI
 function updateDrawHint() {
   const el = $('drawHint'); if (!el) return;
   const n = drawings.length;
-  if (tool === 'hline') el.textContent = `水平線模式：點圖表任一價格放一條水平線（所有週期都看得到）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
+  if (tool === 'hline') el.textContent = `水平線模式：點空白處放水平線（所有週期都看得到）；直接拖已畫的線即可移動。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
   else if (tool === 'trend') el.textContent = pendingTrend
-    ? '趨勢線：已定第一點，再點第二點完成（線會向右延伸）。按「游標/下單」取消/結束。'
-    : `趨勢線模式：點兩下定兩點（所有週期都看得到）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
+    ? '趨勢線：已定第一點，再點第二點完成（線會向右延伸）；直接拖已畫的線也可移動。按「游標/下單」取消/結束。'
+    : `趨勢線模式：點空白處兩下定兩點（所有週期都看得到）；直接拖已畫的線即可移動（拖端點只移該端）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
   else el.textContent = n
-    ? `游標/下單模式：點圖掛單；點已畫的線可選取拖曳移動。已畫 ${n} 條（所有週期顯示）。`
+    ? `游標/下單模式：點空白處掛單；直接拖已畫的線即可移動（拖趨勢線端點只移該端），點線選取後可刪除。已畫 ${n} 條（所有週期顯示）。`
     : '游標/下單模式：點圖掛單。要畫支撐壓力/趨勢線，選上方「水平線」或「趨勢線」。';
   $('btnDelDrawing').disabled = !selectedDrawing();
   $('btnClearDrawings').disabled = !drawings.length;
@@ -263,14 +265,21 @@ function draw() {
   // lines; v6: clipped to the plot, they do not affect the price scale
   for (const d of drawings) {
     const sel = d.id === selectedDrawingId;
+    const grabbed = gesture && gesture.kind === 'drawing' && gesture.id === d.id;
     if (d.kind === 'hline') {
       const y = Y(d.p);
       if (y >= 0 && y <= plotH) {
-        ctx.strokeStyle = '#39c5cf'; ctx.lineWidth = sel ? 3 : 1.8;
+        ctx.strokeStyle = grabbed ? '#a5f3fc' : '#39c5cf'; ctx.lineWidth = grabbed ? 4 : sel ? 3 : 1.8;
         ctx.setLineDash([8, 4]);
         ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
         ctx.lineWidth = 1;
-        if (sel) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(plotW / 2, y, 5, 0, 7); ctx.fill(); }
+        if (sel) { // big centre handle + live price label while dragging
+          ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(plotW / 2, y, 8, 0, 7); ctx.fill();
+          ctx.strokeStyle = '#0e4a52'; ctx.stroke();
+          const lab = d.p.toFixed(2), tw = ctx.measureText(lab).width + 12;
+          ctx.fillStyle = '#0e4a52'; ctx.beginPath(); ctx.roundRect(plotW / 2 + 12, y - 10, tw, 20, 4); ctx.fill();
+          ctx.fillStyle = '#7ee8f2'; ctx.fillText(lab, plotW / 2 + 18, y + 4);
+        }
       }
       // axis tag always shown; clamped to edge with arrow when off-screen
       const ty = Math.max(9, Math.min(plotH - 9, y));
@@ -287,13 +296,13 @@ function draw() {
         ye = y1 + (y2 - y1) * (xe - x1) / (x2 - x1);
       }
       ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
-      ctx.strokeStyle = '#e3b341'; ctx.lineWidth = sel ? 3 : 2;
+      ctx.strokeStyle = grabbed ? '#fde68a' : '#e3b341'; ctx.lineWidth = grabbed ? 4 : sel ? 3 : 2;
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(xe, ye); ctx.stroke(); ctx.lineWidth = 1;
       ctx.restore();
       for (const [hx, hy, hp] of [[x1, y1, d.p1], [x2, y2, d.p2]]) {
         if (hx < 0 || hx > plotW || hy < 0 || hy > plotH) continue;
         ctx.fillStyle = sel ? '#fff' : '#e3b341';
-        ctx.beginPath(); ctx.arc(hx, hy, sel ? 6 : 4, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(hx, hy, sel ? 9 : 5, 0, 7); ctx.fill();
         ctx.strokeStyle = '#0d1117'; ctx.stroke();
         if (sel) { ctx.fillStyle = '#e3b341'; ctx.fillText(hp.toFixed(2), hx + 8, hy - 8); }
       }
@@ -356,12 +365,6 @@ function priceAtY(y) {
 }
 function timeAtX(x) { // snap drawing times to whole minutes (clean across TFs)
   return Math.round((view.tMin + x / view.plotW * (view.tMax - view.tMin)) / 60000) * 60000;
-}
-function drawingTol() { // ~14px touch tolerance in data units
-  return {
-    tolPrice: 14 / view.plotH * (view.pMax - view.pMin),
-    tolTimeMs: 14 / view.plotW * (view.tMax - view.tMin)
-  };
 }
 
 /* ---------- click-to-place ---------- */
@@ -588,42 +591,73 @@ function bind() {
 
   const cv = $('chart');
   const posOf = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  // tap (no drag) action per tool: draw a line/point, or place an order.
+  // Used for taps on empty chart AND taps that land on an existing line
+  // without dragging, so drawing near an existing line still works.
+  const tapAction = p => {
+    if (tool === 'hline') {
+      const d = TickEngine.makeHLine(priceAtY(p.y));
+      if (d) {
+        drawings.push(d); selectedDrawingId = d.id;
+        saveDrawings(); updateDrawHint();
+        logLine(`畫水平線 @ ${d.p.toFixed(2)}（所有週期顯示，直接拖線可移動）`);
+        draw();
+      }
+    } else if (tool === 'trend') {
+      const pt = { tMs: timeAtX(p.x), price: priceAtY(p.y) };
+      if (!pendingTrend) { pendingTrend = pt; updateDrawHint(); draw(); }
+      else {
+        const d = TickEngine.makeTrend(pendingTrend.tMs, pendingTrend.price, pt.tMs, pt.price);
+        pendingTrend = null;
+        if (d) {
+          drawings.push(d); selectedDrawingId = d.id;
+          saveDrawings();
+          logLine(`畫趨勢線 ${d.p1.toFixed(2)} → ${d.p2.toFixed(2)}（所有週期顯示，直接拖線可移動）`);
+        }
+        updateDrawHint(); draw();
+      }
+    } else {
+      selectedDrawingId = null; updateDrawHint();
+      clickPlace(priceAtY(p.y));
+    }
+  };
+  // finish an interrupted drawing drag (pinch/cancel): keep + persist a
+  // real move, revert a mere touch so tap semantics stay clean
+  const settleDrawingGesture = () => {
+    if (!gesture || gesture.kind !== 'drawing') return;
+    const d = drawings.find(x => x.id === gesture.id);
+    if (d && !gesture.moved) Object.assign(d, JSON.parse(JSON.stringify(gesture.orig)));
+    if (gesture.moved) { saveDrawings(); updateDrawHint(); }
+  };
   cv.addEventListener('pointerdown', e => {
     const p = posOf(e);
     pointers.set(e.pointerId, p);
     cv.setPointerCapture(e.pointerId);
     if (pointers.size === 2) {
+      settleDrawingGesture();
       const [a, b] = [...pointers.values()];
       gesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), span: view.tMax - view.tMin, midT: view.tMin + ((a.x + b.x) / 2) / view.plotW * (view.tMax - view.tMin) };
       return;
     }
-    // order line drag takes priority over drawings
-    for (const L of orderLines()) {
-      if (L.kind !== 'entry' && Math.abs(view.Y(L.price) - p.y) < 11 && p.x <= view.plotW) {
-        gesture = { kind: 'line', line: L, moved: false };
-        return;
-      }
+    /* v7: grab in ANY tool mode (right after drawing the tool is still
+       hline/trend — v6 required switching to cursor first, so dragging
+       the fresh line just panned). 24px body / 28px endpoint targets;
+       nearest wins, order lines win when closer. A press that doesn't
+       drag falls back to the tap action on release. */
+    const grab = TickEngine.pickGrabTarget(drawings, orderLines(), view, p.x, p.y);
+    if (grab && grab.kind === 'order') {
+      gesture = { kind: 'line', line: grab.line, moved: false };
+      return;
     }
-    // cursor mode: tap near a drawing selects it; drag moves it
-    // (trend endpoints drag individually)
-    if (tool === 'cursor' && p.x <= view.plotW && p.y <= view.plotH) {
-      const { tolPrice, tolTimeMs } = drawingTol();
-      const hit = TickEngine.hitDrawing(drawings, timeAtX(p.x), priceAtY(p.y), tolPrice, tolTimeMs);
-      if (hit) {
-        selectedDrawingId = hit.id; updateDrawHint();
-        let endpoint = 0;
-        if (hit.kind === 'trend') {
-          const d1 = Math.hypot(view.X(hit.t1) - p.x, view.Y(hit.p1) - p.y);
-          const d2 = Math.hypot(view.X(hit.t2) - p.x, view.Y(hit.p2) - p.y);
-          if (Math.min(d1, d2) < 18) endpoint = d1 <= d2 ? 1 : 2;
-        }
-        gesture = {
-          kind: 'drawing', id: hit.id, endpoint, moved: false,
-          startT: timeAtX(p.x), startP: priceAtY(p.y),
-          orig: JSON.parse(JSON.stringify(hit))
-        };
-        draw(); return;
-      }
+    if (grab && grab.kind === 'drawing') {
+      const hit = drawings.find(d => d.id === grab.id);
+      selectedDrawingId = hit.id; updateDrawHint();
+      gesture = {
+        kind: 'drawing', id: hit.id, endpoint: grab.endpoint, moved: false,
+        startX: p.x, startY: p.y, startT: timeAtX(p.x), startP: priceAtY(p.y),
+        orig: JSON.parse(JSON.stringify(hit))
+      };
+      draw(); return;
     }
     gesture = { kind: 'pan', startX: p.x, startY: p.y, tMin: view.tMin, tMax: view.tMax, moved: false };
   });
@@ -652,10 +686,9 @@ function bind() {
     if (gesture.kind === 'drawing') {
       const d = drawings.find(x => x.id === gesture.id);
       if (d) {
-        gesture.moved = true;
-        Object.assign(d, JSON.parse(JSON.stringify(gesture.orig)));
-        if (gesture.endpoint) TickEngine.moveTrendEndpoint(d, gesture.endpoint, timeAtX(p.x), priceAtY(p.y));
-        else TickEngine.moveDrawing(d, timeAtX(p.x) - gesture.startT, priceAtY(p.y) - gesture.startP);
+        if (Math.hypot(p.x - gesture.startX, p.y - gesture.startY) > 6) gesture.moved = true;
+        Object.assign(d, TickEngine.applyDrawingDrag(gesture.orig, gesture.endpoint,
+          timeAtX(p.x) - gesture.startT, priceAtY(p.y) - gesture.startP));
       }
       draw(); return;
     }
@@ -675,40 +708,26 @@ function bind() {
     pointers.delete(e.pointerId);
     if (!gesture) return;
     if (gesture.kind === 'drawing') {
-      if (gesture.moved) { saveDrawings(); updateDrawHint(); }
-      draw();
-    }
-    if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) {
-      if (tool === 'hline') { // tap sets horizontal line, stay in tool
-        const d = TickEngine.makeHLine(priceAtY(p.y));
-        if (d) {
-          drawings.push(d); selectedDrawingId = d.id;
-          saveDrawings(); updateDrawHint();
-          logLine(`畫水平線 @ ${d.p.toFixed(2)}（所有週期顯示）`);
-          draw();
-        }
-      } else if (tool === 'trend') { // two taps = trend line, stay in tool
-        const pt = { tMs: timeAtX(p.x), price: priceAtY(p.y) };
-        if (!pendingTrend) { pendingTrend = pt; updateDrawHint(); draw(); }
-        else {
-          const d = TickEngine.makeTrend(pendingTrend.tMs, pendingTrend.price, pt.tMs, pt.price);
-          pendingTrend = null;
-          if (d) {
-            drawings.push(d); selectedDrawingId = d.id;
-            saveDrawings();
-            logLine(`畫趨勢線 ${d.p1.toFixed(2)} → ${d.p2.toFixed(2)}（所有週期顯示）`);
-          }
-          updateDrawHint(); draw();
-        }
+      if (gesture.moved) {
+        saveDrawings(); updateDrawHint();
+        const d = drawings.find(x => x.id === gesture.id);
+        if (d) logLine(d.kind === 'hline'
+          ? `水平線移到 ${d.p.toFixed(2)}`
+          : `趨勢線移到 ${d.p1.toFixed(2)} → ${d.p2.toFixed(2)}`);
+        draw();
       } else {
-        selectedDrawingId = null; updateDrawHint();
-        clickPlace(priceAtY(p.y)); // tap/click without drag = place order
+        // press without drag on a line: revert, then tap semantics —
+        // draw modes add a line/point here, cursor mode just selects
+        settleDrawingGesture();
+        if (tool !== 'cursor' && p.x <= view.plotW && p.y <= view.plotH) tapAction({ x: gesture.startX, y: gesture.startY });
+        else draw();
       }
     }
+    if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) tapAction(p);
     if (pointers.size === 0) gesture = null;
   };
   cv.addEventListener('pointerup', endPointer);
-  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); if (!pointers.size) gesture = null; });
+  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); settleDrawingGesture(); if (!pointers.size) gesture = null; draw(); });
   cv.addEventListener('pointerleave', () => { crosshair = null; draw(); });
   cv.addEventListener('wheel', e => {
     e.preventDefault();
