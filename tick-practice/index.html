@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tick 掛單練習｜NQ/ES 歐盤回放</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;
+--green:#3fb950;--red:#f85149;--blue:#58a6ff;--amber:#d29922}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;font-size:14px}
+header{padding:10px 14px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+header h1{font-size:16px;margin:0}
+.badge{background:#21262d;border:1px solid var(--border);border-radius:6px;padding:2px 8px;color:var(--muted);font-size:12px}
+.badge.warn{color:var(--amber);border-color:var(--amber)}
+main{display:grid;grid-template-columns:1fr 320px;gap:10px;padding:10px;max-width:1400px;margin:0 auto}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px}
+#chartWrap{position:relative}
+canvas#chart{width:100%;height:520px;display:block;touch-action:none;cursor:crosshair;border-radius:6px}
+@media(max-width:900px){canvas#chart{height:380px}}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0}
+button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 12px;cursor:pointer;font-size:14px}
+button:hover{border-color:var(--blue)}
+button.active{background:var(--blue);color:#fff;border-color:var(--blue)}
+button.buy{background:#14532d;border-color:var(--green)}
+button.sell{background:#5b1a1a;border-color:var(--red)}
+button:disabled{opacity:.45;cursor:not-allowed}
+input,select{background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;width:90px;font-size:14px}
+label{color:var(--muted);font-size:12px;display:flex;flex-direction:column;gap:2px}
+.big{font-size:20px;font-weight:700}
+.pos{color:var(--green)} .neg{color:var(--red)} .muted{color:var(--muted)}
+#clock{font-variant-numeric:tabular-nums}
+#log{max-height:180px;overflow:auto;font-size:12.5px;line-height:1.55}
+#log div{border-bottom:1px dashed #21262d;padding:2px 0}
+h3{margin:10px 0 4px;font-size:13px;color:var(--muted);letter-spacing:.05em}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{padding:3px 4px;text-align:right;border-bottom:1px solid #21262d}
+th{color:var(--muted);font-weight:400}
+td:first-child,th:first-child{text-align:left}
+.note{font-size:12px;color:var(--muted);line-height:1.6}
+#lockBanner{display:none;background:#5b1a1a;border:1px solid var(--red);border-radius:8px;padding:8px;margin:6px 0;font-weight:700}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎯 Tick 掛單練習</h1>
+  <span class="badge" id="symBadge">載入中…</span>
+  <span class="badge">歐盤 07:30–11:00 London（盲測，日期隱藏）</span>
+  <span class="badge warn">練習用 · Dukascopy CFD bid tick · 非 CME 真期貨</span>
+</header>
+<main>
+  <section class="panel">
+    <div class="row">
+      <span class="big" id="clock">07:30:00</span>
+      <span class="big" id="lastPrice">—</span>
+      <span id="posInfo" class="muted">無持倉</span>
+      <span style="flex:1"></span>
+      <span>當日損益 <b id="dayPnl">US$0</b></span>
+    </div>
+    <div id="lockBanner"></div>
+    <div id="chartWrap"><canvas id="chart"></canvas></div>
+    <div class="row">
+      <button id="btnPlay">▶ 播放</button>
+      <button data-speed="1" class="spd active">1x</button>
+      <button data-speed="5" class="spd">5x</button>
+      <button data-speed="10" class="spd">10x</button>
+      <button data-speed="30" class="spd">30x</button>
+      <button data-speed="60" class="spd">60x</button>
+      <button id="btnStepTick">逐 tick</button>
+      <button id="btnStep10">+10 秒</button>
+      <span style="flex:1"></span>
+      <button data-tf="1" class="tf active">M1</button>
+      <button data-tf="5" class="tf">M5</button>
+    </div>
+    <div class="row">
+      <button id="btnNew">🎲 新隨機場次</button>
+      <button id="btnRestart">↺ 重跑本場</button>
+      <button id="btnReveal">👁 揭曉日期</button>
+      <span id="revealInfo" class="muted"></span>
+    </div>
+    <p class="note">操作：<b>點圖表</b>設定掛單價；掛單後可<b>拖曳</b>圖上的進場／停損／停利線改價。08:00 後為主要練習窗，11:00 自動平倉並取消掛單。</p>
+    <h3>事件紀錄</h3>
+    <div id="log"></div>
+  </section>
+
+  <aside class="panel">
+    <h3>下單</h3>
+    <div class="row">
+      <button id="sideBuy" class="buy active">買進做多</button>
+      <button id="sideSell" class="sell">賣出做空</button>
+      <select id="ordType">
+        <option value="limit">限價 Limit</option>
+        <option value="stop">觸價 Stop</option>
+        <option value="market">市價 Market</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>掛單價<input id="ordPrice" type="number" step="0.25"></label>
+      <label>停損距離（點）<input id="slPts" type="number" step="0.25" value="10"></label>
+      <label>停利距離（點）<input id="tpPts" type="number" step="0.25" value="20"></label>
+    </div>
+    <div class="row">
+      <label>單筆風險預算 US$<input id="riskBudget" type="number" step="10" value="200"></label>
+      <label>口數（微型）<input id="qty" type="number" step="1" min="1" value="1"></label>
+    </div>
+    <div class="note" id="qtyInfo"></div>
+    <div class="row">
+      <button id="btnPlace" class="buy" style="flex:1">送出訂單</button>
+    </div>
+    <div class="row">
+      <button id="btnCancel">取消掛單</button>
+      <button id="btnFlat">全部平倉</button>
+    </div>
+    <div class="note" id="orderInfo">無掛單</div>
+
+    <h3>日風控（FTMO Growth 50K 脈絡）</h3>
+    <div class="row">
+      <label>日獲利停手 US$
+        <select id="profitTarget"><option value="500">+500</option><option value="300">+300（早期）</option></select>
+      </label>
+    </div>
+    <p class="note">日虧損 −US$400 或日獲利達目標即鎖定停手。FTMO Growth 50K：目標 +US$3,000、最大回撤 US$2,000、一致性 40%（僅資訊提示，本頁只強制日鎖定）。</p>
+
+    <h3>成交假設</h3>
+    <p class="note">限價單：tick 觸及或穿過掛單價時以掛單價成交。觸價／市價／停損：以觸發 tick 價加滑價成交（MNQ 1 點、MES 0.25 點）。停利以停利價成交。無 DOM、無排隊位置、無額外點差；資料為 CFD bid tick，與 CME 期貨有基差，練習結果不代表實盤。</p>
+
+    <h3>歷史統計（本機）</h3>
+    <div id="stats" class="note">尚無紀錄</div>
+    <div class="row">
+      <button id="btnExport">匯出 JSON</button>
+      <button id="btnClear">清除歷史</button>
+    </div>
+    <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
+  </aside>
+</main>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
