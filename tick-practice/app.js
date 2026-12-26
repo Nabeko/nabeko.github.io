@@ -1,13 +1,15 @@
 'use strict';
-/* Tick replay practice app v3 (Tradovate order buttons above chart). Data: Dukascopy CFD bid ticks (not CME).
+/* Tick replay practice app v4 (M1/M5/M15/H1) (Tradovate order buttons above chart). Data: Dukascopy CFD bid ticks (not CME).
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '3';
+const VERSION = '4';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
-let sim = null, playing = false, speed = 1, tfMin = 5;
+let sim = null, playing = false, speed = 1;
+const TF_KEY = 'tickPracticeTf';
+let tfMin = [1,5,15,60].includes(+localStorage.getItem(TF_KEY)) ? +localStorage.getItem(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
@@ -113,16 +115,8 @@ let candleCache = { key: '', list: [] };
 function allCandles() {
   const key = tfMin + ':' + cursor;
   if (candleCache.key === key) return candleCache.list;
-  const step = tfMin * 60000, map = new Map();
-  const put = (t, o, h, l, c) => {
-    const k = Math.floor(t / step) * step;
-    let x = map.get(k);
-    if (!x) { x = { t: k, o, h, l, c }; map.set(k, x); }
-    x.h = Math.max(x.h, h); x.l = Math.min(x.l, l); x.c = c;
-  };
-  for (const c of ctxCandles1m) put(c.t, c.o, c.h, c.l, c.c);
-  for (let i = 0; i < cursor; i++) { const [t, p] = ticks[i]; put(t, p, p, p, p); }
-  const list = [...map.values()].sort((a, b) => a.t - b.t);
+  // wall-clock aligned buckets (H1 =整點), see engine.aggregateCandles
+  const list = TickEngine.aggregateCandles(ctxCandles1m, ticks, cursor, tfMin);
   candleCache = { key, list };
   return list;
 }
@@ -197,7 +191,8 @@ function draw() {
   const spanH = (view.tMax - view.tMin) / 3600e3;
   const tStep = spanH > 48 ? 12 * 3600e3 : spanH > 12 ? 3 * 3600e3 : spanH > 4 ? 3600e3 : 30 * 60e3;
   ctx.fillStyle = '#8b949e';
-  for (let t = Math.ceil(view.tMin / tStep) * tStep; t <= view.tMax; t += tStep) {
+  const gridOff = 450 * 60000; // t=0 is 07:30; grid lines on wall-clock boundaries
+  for (let t = Math.ceil((view.tMin + gridOff) / tStep) * tStep - gridOff; t <= view.tMax; t += tStep) {
     ctx.strokeStyle = '#1a1f27';
     ctx.beginPath(); ctx.moveTo(X(t), 0); ctx.lineTo(X(t), plotH); ctx.stroke();
     ctx.fillText(fmtClock(t).slice(0, 5), X(t) - 14, H - 7);
@@ -387,9 +382,17 @@ function bind() {
     speed = +b.dataset.speed;
     document.querySelectorAll('.spd').forEach(x => x.classList.toggle('active', x === b));
   });
+  const applyTf = () => document.querySelectorAll('.tf').forEach(x =>
+    x.classList.toggle('active', +x.dataset.tf === tfMin));
+  applyTf();
   document.querySelectorAll('.tf').forEach(b => b.onclick = () => {
     tfMin = +b.dataset.tf;
-    document.querySelectorAll('.tf').forEach(x => x.classList.toggle('active', x === b));
+    localStorage.setItem(TF_KEY, tfMin);
+    applyTf();
+    // widen view if needed so larger timeframes show prior days sensibly;
+    // replay/orders/position/PnL untouched
+    const minSpan = tfMin >= 60 ? 72 * 3600e3 : tfMin >= 15 ? 24 * 3600e3 : 0;
+    if (view.tMax - view.tMin < minSpan) view.tMin = view.tMax - minSpan;
     draw();
   });
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };

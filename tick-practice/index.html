@@ -50,6 +50,9 @@ td:first-child,th:first-child{text-align:left}
 #modeRow{display:flex;gap:6px;align-items:center;margin:0 0 6px;flex-wrap:wrap}
 #modeRow .lbl{color:var(--muted);font-size:12.5px}
 #modeRow button{padding:5px 14px;font-size:13px;border-radius:999px}
+#tfRow{display:flex;gap:6px;align-items:center;margin:0 0 6px}
+#tfRow .lbl{color:var(--muted);font-size:12.5px}
+#tfRow button{flex:1;min-height:40px;font-size:16px;font-weight:700;border-radius:8px}
 #orderHint{font-size:12px;color:var(--muted);margin:0 0 6px;line-height:1.5}
 #lockBanner{display:none;background:#5b1a1a;border:1px solid var(--red);border-radius:8px;padding:8px;margin:6px 0;font-weight:700}
 </style>
@@ -83,6 +86,13 @@ td:first-child,th:first-child{text-align:left}
       <span class="lbl">（點圖表價格位置掛限價/觸價單）</span>
     </div>
     <p id="orderHint"></p>
+    <div id="tfRow">
+      <span class="lbl">週期</span>
+      <button data-tf="1" class="tf">M1</button>
+      <button data-tf="5" class="tf active">M5</button>
+      <button data-tf="15" class="tf">M15</button>
+      <button data-tf="60" class="tf">H1</button>
+    </div>
     <div id="chartWrap"><canvas id="chart"></canvas></div>
     <div class="row">
       <button id="btnPlay">▶ 播放</button>
@@ -94,8 +104,6 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnStepTick">逐 tick</button>
       <button id="btnStep10">+10 秒</button>
       <span style="flex:1"></span>
-      <button data-tf="1" class="tf">M1</button>
-      <button data-tf="5" class="tf active">M5</button>
       <button id="btnZoomIn">＋放大</button>
       <button id="btnZoomOut">－縮小</button>
       <button id="btnFollow" class="active">跟隨最新</button>
@@ -149,7 +157,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=3"></script>
-<script src="app.js?v=3"></script>
+<script src="engine.js?v=4"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

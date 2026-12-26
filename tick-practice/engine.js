@@ -279,5 +279,39 @@
     return out;
   }
 
-  return { Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType, decodeContext: decodeContext };
+  /* Aggregate 1m context candles + live session ticks into tfMin bars.
+     t is ms relative to session start 07:30 London, so wall-clock minute
+     = 450 + t/60000. Buckets align to Europe/London wall-clock boundaries:
+     bucket start t satisfies (450 + t/60000) % tfMin === 0. For M1/M5/M15
+     (tfMin divides 450) this equals floor(t/step)*step; for H1 buckets start
+     at t = -30min, +30min, +90min... i.e. 07:00, 08:00, 09:00 London.
+     ctxCandles: [{t,o,h,l,c}] 1m, ticks: [[tMs,price]...], cursor: ticks consumed. */
+  var SESSION_START_MIN = 450; // 07:30
+  function bucketStart(tMs, tfMin) {
+    var step = tfMin * 60000, off = SESSION_START_MIN * 60000;
+    return Math.floor((tMs + off) / step) * step - off;
+  }
+  function aggregateCandles(ctxCandles, ticks, cursor, tfMin) {
+    var map = new Map();
+    function put(t, o, h, l, c) {
+      var k = bucketStart(t, tfMin);
+      var x = map.get(k);
+      if (!x) { x = { t: k, o: o, h: h, l: l, c: c }; map.set(k, x); }
+      if (h > x.h) x.h = h;
+      if (l < x.l) x.l = l;
+      x.c = c;
+    }
+    for (var i = 0; i < ctxCandles.length; i++) {
+      var c = ctxCandles[i]; put(c.t, c.o, c.h, c.l, c.c);
+    }
+    var n = Math.min(cursor, ticks.length);
+    for (var j = 0; j < n; j++) put(ticks[j][0], ticks[j][1], ticks[j][1], ticks[j][1], ticks[j][1]);
+    return Array.from(map.values()).sort(function (a, b) { return a.t - b.t; });
+  }
+
+  return {
+    Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
+    decodeContext: decodeContext, aggregateCandles: aggregateCandles,
+    bucketStart: bucketStart
+  };
 });
