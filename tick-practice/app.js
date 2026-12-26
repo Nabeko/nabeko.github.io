@@ -1,5 +1,8 @@
 'use strict';
-/* Tick replay practice app v7 (drawing tools, lines in data coordinates;
+/* Tick replay practice app v8 (prior-day POC/VAH/VAL indicator lines:
+   prior US regular session 09:30-16:00 ET, Dukascopy CFD tick volume,
+   bin NQ 5pt/ES 1pt, display-only — never grabbable, never in auto-scale;
+   v7 drawing tools, lines in data coordinates;
    v6 fix: drawings no longer pin the price auto-scale, TF switch resets
    to a sensible span; v7 fix: drawn lines grabbable by direct drag in
    ANY tool mode with 24px/28px touch targets — v6 only grabbed in
@@ -8,7 +11,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '7';
+const VERSION = '8';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -26,6 +29,20 @@ let gesture = null; // {kind:'line'|'pan'|'pinch'|'drawing', ...}
 let tool = 'cursor'; // 'cursor' | 'hline' | 'trend'
 let drawings = [], selectedDrawingId = null, pendingTrend = null; // {tMs,price}
 const DRAW_KEY = 'tickPracticeDrawingsV1';
+/* v8 prior-day VP toggles: POC default on, VAH/VAL default off, persisted */
+const POC_KEY = 'tickPracticeShowPoc', VA_KEY = 'tickPracticeShowVa';
+let showPoc = TickEngine.parseBoolPref(localStorage.getItem(POC_KEY), true);
+let showVa = TickEngine.parseBoolPref(localStorage.getItem(VA_KEY), false);
+function updateVpChips() {
+  $('chipPoc').classList.toggle('active', showPoc);
+  $('chipVa').classList.toggle('active', showVa);
+  const vp = session && session.priorVP;
+  $('vpInfo').textContent = vp
+    ? `前日POC ${vp.poc.toFixed(2)} · VAH ${vp.vah.toFixed(2)} · VAL ${vp.val.toFixed(2)}` +
+      (vp.lowVol ? '（前日量低，僅供參考）' : '') +
+      (revealed && vp.priorDate ? ` · 前日 ${vp.priorDate}` : '')
+    : '';
+}
 function loadAllDrawings() { try { return JSON.parse(localStorage.getItem(DRAW_KEY)) || {}; } catch { return {}; } }
 function loadDrawingsFor(id) {
   const all = loadAllDrawings();
@@ -95,6 +112,7 @@ async function newSession(meta) {
   resetSim();
   $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
+  updateVpChips();
   logLine('新場次：左邊是前幾日 K 線（可拖曳往回看），按播放開始。點圖表價格位置直接掛單。');
 }
 function resetSim() {
@@ -261,6 +279,30 @@ function draw() {
     ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
   }
   ctx.globalAlpha = 1;
+  // v8 prior-day POC/VAH/VAL indicator lines: fixed price, all TFs,
+  // display-only (not in pickGrabTarget, not in price auto-scale);
+  // clipped off-screen with clamped ▲▼ axis tag like drawings
+  for (const L of TickEngine.indicatorLines(session && session.priorVP, showPoc, showVa)) {
+    const y = Y(L.price);
+    const isPoc = L.kind === 'poc';
+    const col = isPoc ? '#f0883e' : '#bc8cff';
+    if (y >= 0 && y <= plotH) {
+      ctx.strokeStyle = col; ctx.lineWidth = isPoc ? 2 : 1.4;
+      ctx.setLineDash(isPoc ? [] : [6, 4]);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+      const lab = `${L.label} ${L.price.toFixed(2)}`;
+      const tw = ctx.measureText(lab).width + 12;
+      ctx.fillStyle = isPoc ? '#5a2d0c' : '#35255c';
+      ctx.beginPath(); ctx.roundRect(2, y - 10, tw, 20, 4); ctx.fill();
+      ctx.fillStyle = col; ctx.fillText(lab, 8, y + 4);
+    }
+    const ty = Math.max(9, Math.min(plotH - 9, y));
+    const arrow = y < 0 ? '▲' : y > plotH ? '▼' : '';
+    ctx.fillStyle = isPoc ? '#5a2d0c' : '#35255c';
+    ctx.fillRect(plotW + 1, ty - 9, axisW - 2, 18);
+    ctx.fillStyle = col; ctx.fillText(arrow + L.price.toFixed(2), plotW + 6, ty + 4);
+  }
   // v5 drawings (data coords -> same place at M1/M5/M15/H1), under order
   // lines; v6: clipped to the plot, they do not affect the price scale
   for (const d of drawings) {
@@ -517,7 +559,10 @@ function bind() {
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
   $('btnNew').onclick = () => newSession();
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
-  $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); };
+  $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
+  updateVpChips();
+  $('chipPoc').onclick = () => { showPoc = !showPoc; localStorage.setItem(POC_KEY, showPoc ? '1' : '0'); updateVpChips(); draw(); };
+  $('chipVa').onclick = () => { showVa = !showVa; localStorage.setItem(VA_KEY, showVa ? '1' : '0'); updateVpChips(); draw(); };
   const zoomCenter = () => Math.max(view.tMin, Math.min(view.tMax, simNowMs));
   $('btnZoomIn').onclick = () => zoomAt(0.6, zoomCenter());
   $('btnZoomOut').onclick = () => zoomAt(1.7, zoomCenter());

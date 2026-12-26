@@ -59,6 +59,13 @@ td:first-child,th:first-child{text-align:left}
 #drawRow button{min-height:40px;padding:6px 14px;font-size:14px;border-radius:8px}
 #drawRow button.tool.active{background:#9e6a00;border-color:var(--amber);color:#fff}
 #drawHint{font-size:12px;color:var(--amber);margin:0 0 6px;line-height:1.5;min-height:16px}
+#vpRow{display:flex;gap:6px;align-items:center;margin:0 0 6px;flex-wrap:wrap}
+#vpRow .lbl{color:var(--muted);font-size:12.5px}
+#vpRow button{min-height:40px;padding:6px 16px;font-size:14px;border-radius:999px}
+#chipPoc.active{background:#5a2d0c;border-color:#f0883e;color:#f0883e;font-weight:700}
+#chipVa.active{background:#35255c;border-color:#bc8cff;color:#bc8cff;font-weight:700}
+#vpInfo{font-size:12.5px;color:#f0883e}
+#vpNote{font-size:11.5px;color:var(--muted);margin:0 0 6px;line-height:1.5}
 #lockBanner{display:none;background:#5b1a1a;border:1px solid var(--red);border-radius:8px;padding:8px;margin:6px 0;font-weight:700}
 </style>
 </head>
@@ -108,6 +115,13 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnClearDrawings">清除全部</button>
     </div>
     <p id="drawHint"></p>
+    <div id="vpRow">
+      <span class="lbl">指標</span>
+      <button id="chipPoc">前日POC</button>
+      <button id="chipVa">VAH/VAL</button>
+      <span id="vpInfo"></span>
+    </div>
+    <p id="vpNote">前日POC＝前一美股正規盤 09:30–16:00 ET 的量價分布最高量價位，VAH/VAL 為 70% 價值區上下緣；量為 Dukascopy CFD tick 量（非 CME 合約量），bin NQ 5pt／ES 1pt。指標線只顯示、不可拖曳，所有週期同一價位。</p>
     <div id="chartWrap"><canvas id="chart"></canvas></div>
     <div class="row">
       <button id="btnPlay">▶ 播放</button>
@@ -173,7 +187,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=7"></script>
-<script src="app.js?v=7"></script>
+<script src="engine.js?v=8"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>

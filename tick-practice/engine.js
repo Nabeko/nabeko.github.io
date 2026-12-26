@@ -510,8 +510,32 @@
     return { pMin: pMin - pad, pMax: pMax + pad };
   }
 
+  /* v8 prior-day volume profile indicator lines. Computed offline
+     (build/add_prior_vp.py): prior US regular session 09:30-16:00 ET,
+     Dukascopy CFD tick volume (not CME), bin NQ 5pt / ES 1pt.
+     Indicator lines are display-only: app never passes them to
+     pickGrabTarget or priceRangeForView, so they cannot be grabbed,
+     dragged, deleted, or pin the auto-scale. */
+  function indicatorLines(priorVP, showPoc, showVa) {
+    var out = [];
+    if (!priorVP) return out;
+    if (showVa && isFinite(priorVP.vah))
+      out.push({ kind: 'vah', price: priorVP.vah, label: '前日VAH' });
+    if (showPoc && isFinite(priorVP.poc))
+      out.push({ kind: 'poc', price: priorVP.poc, label: '前日POC' });
+    if (showVa && isFinite(priorVP.val))
+      out.push({ kind: 'val', price: priorVP.val, label: '前日VAL' });
+    return out;
+  }
+  /* localStorage toggle preference: null (unset) -> default. */
+  function parseBoolPref(stored, def) {
+    if (stored == null) return !!def;
+    return stored === '1' || stored === 'true';
+  }
+
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
+    indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
     decodeContext: decodeContext, aggregateCandles: aggregateCandles,
     bucketStart: bucketStart,
     makeHLine: makeHLine, makeTrend: makeTrend, trendPriceAt: trendPriceAt,
