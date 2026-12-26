@@ -23,6 +23,7 @@
     this.trades = [];        // closed trades
     this.events = [];        // human-readable event log entries {tMs, text}
     this.locked = false;
+    this.ended = false;
     this.lockReason = '';
     this.lastPrice = null;
     this.lastTimeMs = 0;
@@ -135,6 +136,7 @@
 
     // auto-flat at session end (11:00 London)
     if (tMs >= this.sessionEndMs) {
+      this.ended = true;
       if (this.position) this.flatten('11:00 自動平倉');
       if (this.orders.length) { this.orders = []; this.log(tMs, '11:00 取消未成交掛單'); }
       return;
@@ -168,6 +170,44 @@
     }
 
     this.checkDayLock(tMs);
+  };
+
+  /* v3: big-button market entry with bracket attached.
+     Replaces (cancels) any working order first; rejected while position open. */
+  Sim.prototype.placeMarketBracket = function (side, qty, slPts, tpPts) {
+    if (this.locked) return { ok: false, error: '當日已鎖定（' + this.lockReason + '）' };
+    if (this.ended) return { ok: false, error: '本場已結束（11:00）' };
+    if (this.position) return { ok: false, error: '已有持倉，先全部出場再下新單' };
+    if (this.lastPrice == null) return { ok: false, error: '尚無報價' };
+    if (!(qty >= 1)) return { ok: false, error: '口數需 ≥ 1' };
+    var replaced = false;
+    if (this.orders.length) { this.orders = []; replaced = true; this.log(this.lastTimeMs, '市價進場前先取消原掛單'); }
+    var fill = this.lastPrice + side * this.spec.slippage;
+    var r = this.placeOrder({
+      side: side, type: 'market', qty: qty,
+      sl: slPts > 0 ? fill - side * slPts : null,
+      tp: tpPts > 0 ? fill + side * tpPts : null
+    });
+    if (r.ok) r.replacedOrder = replaced;
+    return r;
+  };
+
+  /* v3: Tradovate flatten-all = close position at market + cancel working order. */
+  Sim.prototype.flattenAll = function () {
+    var cancelled = this.orders.length;
+    if (cancelled) { this.orders = []; this.log(this.lastTimeMs, '全部出場：取消掛單'); }
+    var trade = this.position ? this.flatten('全部出場') : null;
+    return { cancelled: cancelled, trade: trade };
+  };
+
+  /* v3: enable/disable state for the big 買入/賣出/全部出場 buttons. */
+  Sim.prototype.buttonState = function () {
+    if (this.locked) return { canBuy: false, canSell: false, canFlatten: false, hint: '當日已鎖定停手（' + this.lockReason + '）' };
+    if (this.ended) return { canBuy: false, canSell: false, canFlatten: false, hint: '本場已結束（11:00），可重跑或開新場' };
+    if (this.lastPrice == null) return { canBuy: false, canSell: false, canFlatten: false, hint: '尚無報價' };
+    if (this.position) return { canBuy: false, canSell: false, canFlatten: true, hint: '持倉中：買入/賣出停用（不加碼、不反手），要離場按「全部出場」；停損/停利線可直接拖曳' };
+    if (this.orders.length) return { canBuy: true, canSell: true, canFlatten: true, hint: '有掛單中：按買入/賣出會先取消掛單再市價進場；「全部出場」只取消掛單' };
+    return { canBuy: true, canSell: true, canFlatten: false, hint: '買入/賣出＝立即市價進場並自動掛停損停利；或點圖表價格位置掛限價/觸價單' };
   };
 
   /* Tradovate-like click placement: type inferred from side vs last price.

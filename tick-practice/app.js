@@ -1,9 +1,9 @@
 'use strict';
-/* Tick replay practice app v2. Data: Dukascopy CFD bid ticks (not CME).
+/* Tick replay practice app v3 (Tradovate order buttons above chart). Data: Dukascopy CFD bid ticks (not CME).
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '2';
+const VERSION = '3';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -311,6 +311,13 @@ function refresh() {
     $('orderInfo').textContent = `掛單：${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} @ ${o.price.toFixed(2)} ×${o.qty}` +
       (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（拖曳圖上線改價）';
   } else $('orderInfo').textContent = sim && sim.position ? '持倉中（停損/停利線可拖曳，停損可拖過進場價保本）' : '無掛單 — 點圖表價格位置直接掛單';
+  if (sim) {
+    const bs = sim.buttonState();
+    $('btnBuyMkt').disabled = !bs.canBuy;
+    $('btnSellMkt').disabled = !bs.canSell;
+    $('btnFlatAll').disabled = !bs.canFlatten;
+    $('orderHint').textContent = bs.hint;
+  }
 }
 function updateQtyInfo() {
   if (!session) return;
@@ -400,14 +407,14 @@ function bind() {
   $('btnNow').onclick = jumpToNow;
   const setSide = s => {
     side = s;
-    $('sideBuy').classList.toggle('active', s > 0);
-    $('sideSell').classList.toggle('active', s < 0);
+    $('modeBuy').classList.toggle('active', s > 0);
+    $('modeSell').classList.toggle('active', s < 0);
     $('modeHint').textContent = s > 0
       ? '點擊掛單模式：買進 — 點現價下方＝買限價，點上方＝買觸價'
       : '點擊掛單模式：賣出 — 點現價上方＝賣限價，點下方＝賣觸價';
   };
-  $('sideBuy').onclick = () => setSide(1);
-  $('sideSell').onclick = () => setSide(-1);
+  $('modeBuy').onclick = () => setSide(1);
+  $('modeSell').onclick = () => setSide(-1);
   setSide(1);
   $('slPts').oninput = () => {
     const sl = +$('slPts').value || 0;
@@ -416,20 +423,33 @@ function bind() {
   };
   $('riskBudget').oninput = updateQtyInfo;
   $('profitTarget').onchange = () => { if (sim) sim.dayProfitTarget = +$('profitTarget').value; };
-  $('btnMarket').onclick = () => {
-    if (!sim || sim.lastPrice == null) return;
-    const price = sim.lastPrice;
-    const r = sim.placeOrder({
-      side, type: 'market', price, qty: Math.max(1, Math.floor(+$('qty').value || 1)),
-      sl: (+$('slPts').value || 0) > 0 ? price - side * (+$('slPts').value) : null,
-      tp: (+$('tpPts').value || 0) > 0 ? price + side * (+$('tpPts').value) : null
-    });
-    if (!r.ok) { logLine('⚠ ' + r.error); return; }
-    logLine(`[${fmtClock(simNowMs)}] 市價成交 @ ${r.fillPrice.toFixed(2)}`);
+  const drainEvents = before => {
+    for (let i = before; i < sim.events.length; i++)
+      logLine(`[${fmtClock(sim.events[i].tMs)}] ${sim.events[i].text}`);
+  };
+  const marketEntry = sideSign => {
+    if (!sim) return;
+    setSide(sideSign); // also sets click-placement mode to this side
+    sim.riskBudget = +$('riskBudget').value || 200;
+    const before = sim.events.length;
+    const r = sim.placeMarketBracket(sideSign,
+      Math.max(1, Math.floor(+$('qty').value || 1)),
+      +$('slPts').value || 0, +$('tpPts').value || 0);
+    if (!r.ok) { logLine('⚠ ' + r.error); refresh(); return; }
+    drainEvents(before);
+    logLine(`[${fmtClock(simNowMs)}] ${sideSign > 0 ? '買入' : '賣出'}市價成交 @ ${r.fillPrice.toFixed(2)}，停損/停利線可拖曳`);
     refresh();
   };
-  $('btnCancel').onclick = () => { if (sim.orders.length) { sim.cancelOrder(sim.orders[0].id); logLine('取消掛單'); refresh(); } };
-  $('btnFlat').onclick = () => { const t = sim.flatten('手動平倉'); if (t) logLine(`[${fmtClock(simNowMs)}] 手動平倉 @ ${t.exit.toFixed(2)}，${fmtUsd(t.usd)}`); refresh(); };
+  $('btnBuyMkt').onclick = () => marketEntry(1);
+  $('btnSellMkt').onclick = () => marketEntry(-1);
+  $('btnFlatAll').onclick = () => {
+    if (!sim) return;
+    const before = sim.events.length;
+    const r = sim.flattenAll();
+    drainEvents(before);
+    if (!r.trade && !r.cancelled) logLine('無持倉也無掛單');
+    refresh();
+  };
   $('btnExport').onclick = () => {
     const blob = new Blob([localStorage.getItem(HIST_KEY) || '[]'], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
