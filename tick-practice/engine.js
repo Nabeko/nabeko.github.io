@@ -407,6 +407,46 @@
       price: view.pMin + (view.plotH - y) / view.plotH * (view.pMax - view.pMin)
     };
   }
+  /* v6 view scale (bug fix): drawings must NOT enter the price auto-scale.
+     v5 forced every drawing price into pMin/pMax, so a support line drawn
+     on H1 ~600pt away pinned the y-range forever: zooming x never enlarged
+     candles vertically and entry/SL/TP stayed a few px apart. Likewise the
+     TF switch only widened the x-span, so M5 inherited H1's 72h span and
+     candle width stayed clamped at minimum. Fixes: price range from
+     visible candles + order/last prices only (drawings clip off-screen),
+     and each timeframe gets a sensible default span on switch. */
+  function defaultSpanMs(tfMin) {
+    if (tfMin >= 60) return 72 * 3600e3;
+    if (tfMin >= 15) return 24 * 3600e3;
+    if (tfMin >= 5) return 6 * 3600e3;
+    return 90 * 60e3;
+  }
+  /* View after switching timeframe: default span for the new TF, anchored
+     at the current right edge so pan/follow position is preserved. */
+  function tfSwitchView(view, tfMin) {
+    return { tMin: view.tMax - defaultSpanMs(tfMin), tMax: view.tMax };
+  }
+  /* Price auto-scale: visible candles + extraPrices (order lines, last
+     price) only. Drawings are deliberately not a parameter. */
+  function priceRangeForView(candles, view, tfMin, extraPrices) {
+    var stepMs = tfMin * 60000, pMin = Infinity, pMax = -Infinity;
+    for (var i = 0; i < candles.length; i++) {
+      var c = candles[i];
+      if (c.t + stepMs < view.tMin || c.t > view.tMax) continue;
+      if (c.l < pMin) pMin = c.l;
+      if (c.h > pMax) pMax = c.h;
+    }
+    var ex = extraPrices || [];
+    for (var j = 0; j < ex.length; j++) {
+      if (ex[j] == null || !isFinite(ex[j])) continue;
+      if (ex[j] < pMin) pMin = ex[j];
+      if (ex[j] > pMax) pMax = ex[j];
+    }
+    if (!isFinite(pMin)) return null;
+    if (pMax - pMin < 1) { pMax += 0.5; pMin -= 0.5; }
+    var pad = (pMax - pMin) * 0.10;
+    return { pMin: pMin - pad, pMax: pMax + pad };
+  }
 
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
@@ -416,6 +456,8 @@
     hitDrawing: hitDrawing, moveDrawing: moveDrawing,
     moveTrendEndpoint: moveTrendEndpoint,
     serializeDrawings: serializeDrawings, deserializeDrawings: deserializeDrawings,
-    dataToView: dataToView, viewToData: viewToData
+    dataToView: dataToView, viewToData: viewToData,
+    defaultSpanMs: defaultSpanMs, tfSwitchView: tfSwitchView,
+    priceRangeForView: priceRangeForView
   };
 });

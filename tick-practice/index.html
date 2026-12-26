@@ -123,6 +123,7 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnZoomOut">－縮小</button>
       <button id="btnFollow" class="active">跟隨最新</button>
       <button id="btnNow">回到現在</button>
+      <button id="btnResetView">重置檢視</button>
     </div>
     <div class="row">
       <b id="modeHint" style="color:var(--blue)"></b>
@@ -133,7 +134,7 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnReveal">👁 揭曉日期</button>
       <span id="revealInfo" class="muted"></span>
     </div>
-    <p class="note">操作（像 Tradovate）：圖表上方<b>買入／賣出</b>立即市價進場、<b>全部出場</b>平倉＋取消掛單；<b>點圖表價格位置直接掛單</b>，停損／停利線同時出現在圖上；<b>拖曳</b>進場線移動掛單（停損停利跟著移），停損／停利線也可單獨拖，成交後仍可拖（停損可拖過進場價保本）。<b>拖曳圖表空白處</b>左右平移看前幾日 K 線，滾輪／雙指縮放。<b>畫線</b>：水平線點一下定價、趨勢線點兩下定兩點，線會顯示在所有週期（M1/M5/M15/H1 同一位置）；游標模式點線可選取拖曳，刪除選取／清除全部在畫線列。08:00 後為主要練習窗，11:00 自動平倉並取消掛單。</p>
+    <p class="note">操作（像 Tradovate）：圖表上方<b>買入／賣出</b>立即市價進場、<b>全部出場</b>平倉＋取消掛單；<b>點圖表價格位置直接掛單</b>，停損／停利線同時出現在圖上；<b>拖曳</b>進場線移動掛單（停損停利跟著移），停損／停利線也可單獨拖，成交後仍可拖（停損可拖過進場價保本）。<b>拖曳圖表空白處</b>左右平移看前幾日 K 線，滾輪／雙指縮放。<b>畫線</b>：水平線點一下定價、趨勢線點兩下定兩點，線會顯示在所有週期（M1/M5/M15/H1 同一位置）；游標模式點線可選取拖曳，刪除選取／清除全部在畫線列；畫線不影響圖表縮放，線在目前價格範圍外時右側標籤以▲▼指示方向，切週期自動回到該週期預設範圍，檢視亂掉按「重置檢視」。08:00 後為主要練習窗，11:00 自動平倉並取消掛單。</p>
     <h3>事件紀錄</h3>
     <div id="log"></div>
   </section>
@@ -172,7 +173,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="engine.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

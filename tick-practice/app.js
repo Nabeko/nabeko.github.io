@@ -1,10 +1,12 @@
 'use strict';
-/* Tick replay practice app v5 (drawing tools, lines in data coordinates
+/* Tick replay practice app v6 (drawing tools, lines in data coordinates;
+   v6 fix: drawings no longer pin the price auto-scale, TF switch resets
+   to a sensible span so M5 after H1 drawing zooms normally)
    shown identically on M1/M5/M15/H1). Data: Dukascopy CFD bid ticks (not CME).
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '5';
+const VERSION = '6';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -103,7 +105,7 @@ function resetSim() {
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
   if (ticks.length) { sim.lastPrice = ticks[0][1]; sim.lastTimeMs = 0; }
   follow = true; $('btnFollow').classList.add('active');
-  view.tMax = 15 * 60e3; view.tMin = view.tMax - 18 * 3600e3;
+  view.tMax = 15 * 60e3; view.tMin = view.tMax - TickEngine.defaultSpanMs(tfMin);
   updateQtyInfo(); refresh();
 }
 function advanceTo(targetMs) {
@@ -196,21 +198,17 @@ function draw() {
   const axisW = 68, plotW = W - axisW, plotH = H - 24;
   const cs = allCandles();
   const stepMs = tfMin * 60000;
-  let pMin = Infinity, pMax = -Infinity;
-  for (const c of cs) {
-    if (c.t + stepMs < view.tMin || c.t > view.tMax) continue;
-    pMin = Math.min(pMin, c.l); pMax = Math.max(pMax, c.h);
-  }
   const lines = orderLines();
-  for (const L of lines) { pMin = Math.min(pMin, L.price); pMax = Math.max(pMax, L.price); }
-  for (const d of drawings) { // keep drawn lines visible at every timeframe
-    if (d.kind === 'hline') { pMin = Math.min(pMin, d.p); pMax = Math.max(pMax, d.p); }
-    else { pMin = Math.min(pMin, d.p1, d.p2); pMax = Math.max(pMax, d.p1, d.p2); }
-  }
-  if (sim && sim.lastPrice != null) { pMin = Math.min(pMin, sim.lastPrice); pMax = Math.max(pMax, sim.lastPrice); }
-  if (!isFinite(pMin)) { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
-  if (pMax - pMin < 1) { pMax += 0.5; pMin -= 0.5; }
-  const pad = (pMax - pMin) * 0.10; pMin -= pad; pMax += pad;
+  // v6: price auto-scale from visible candles + order/last prices ONLY.
+  // Drawings never enter the scale (a far H1 support line used to pin the
+  // y-range and crush candles/order lines); off-screen lines are clipped
+  // and hline tags clamp to the axis edge with an arrow instead.
+  const extra = lines.map(L => L.price);
+  if (sim && sim.lastPrice != null) extra.push(sim.lastPrice);
+  const range = TickEngine.priceRangeForView(cs, view, tfMin, extra);
+  let pMin, pMax;
+  if (range) { pMin = range.pMin; pMax = range.pMax; }
+  else { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
   view.pMin = pMin; view.pMax = pMax; view.plotW = plotW; view.plotH = plotH;
   const X = t => (t - view.tMin) / (view.tMax - view.tMin) * plotW;
   const Y = p => plotH - (p - pMin) / (pMax - pMin) * plotH;
@@ -261,18 +259,24 @@ function draw() {
     ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
   }
   ctx.globalAlpha = 1;
-  // v5 drawings (data coords -> same place at M1/M5/M15/H1), under order lines
+  // v5 drawings (data coords -> same place at M1/M5/M15/H1), under order
+  // lines; v6: clipped to the plot, they do not affect the price scale
   for (const d of drawings) {
     const sel = d.id === selectedDrawingId;
     if (d.kind === 'hline') {
       const y = Y(d.p);
-      ctx.strokeStyle = '#39c5cf'; ctx.lineWidth = sel ? 3 : 1.8;
-      ctx.setLineDash([8, 4]);
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
-      ctx.lineWidth = 1;
-      ctx.fillStyle = '#0e4a52'; ctx.fillRect(plotW + 1, y - 9, axisW - 2, 18);
-      ctx.fillStyle = '#7ee8f2'; ctx.fillText(d.p.toFixed(2), plotW + 6, y + 4);
-      if (sel) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(plotW / 2, y, 5, 0, 7); ctx.fill(); }
+      if (y >= 0 && y <= plotH) {
+        ctx.strokeStyle = '#39c5cf'; ctx.lineWidth = sel ? 3 : 1.8;
+        ctx.setLineDash([8, 4]);
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
+        ctx.lineWidth = 1;
+        if (sel) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(plotW / 2, y, 5, 0, 7); ctx.fill(); }
+      }
+      // axis tag always shown; clamped to edge with arrow when off-screen
+      const ty = Math.max(9, Math.min(plotH - 9, y));
+      const arrow = y < 0 ? '▲' : y > plotH ? '▼' : '';
+      ctx.fillStyle = '#0e4a52'; ctx.fillRect(plotW + 1, ty - 9, axisW - 2, 18);
+      ctx.fillStyle = '#7ee8f2'; ctx.fillText(arrow + d.p.toFixed(2), plotW + 6, ty + 4);
     } else {
       const x1 = X(d.t1), y1 = Y(d.p1), x2 = X(d.t2), y2 = Y(d.p2);
       // ray extension to right edge (or left if drawn right-to-left)
@@ -282,9 +286,12 @@ function draw() {
         xe = dir > 0 ? plotW : 0;
         ye = y1 + (y2 - y1) * (xe - x1) / (x2 - x1);
       }
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
       ctx.strokeStyle = '#e3b341'; ctx.lineWidth = sel ? 3 : 2;
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(xe, ye); ctx.stroke(); ctx.lineWidth = 1;
+      ctx.restore();
       for (const [hx, hy, hp] of [[x1, y1, d.p1], [x2, y2, d.p2]]) {
+        if (hx < 0 || hx > plotW || hy < 0 || hy > plotH) continue;
         ctx.fillStyle = sel ? '#fff' : '#e3b341';
         ctx.beginPath(); ctx.arc(hx, hy, sel ? 6 : 4, 0, 7); ctx.fill();
         ctx.strokeStyle = '#0d1117'; ctx.stroke();
@@ -476,10 +483,12 @@ function bind() {
     tfMin = +b.dataset.tf;
     localStorage.setItem(TF_KEY, tfMin);
     applyTf();
-    // widen view if needed so larger timeframes show prior days sensibly;
-    // replay/orders/position/PnL untouched
-    const minSpan = tfMin >= 60 ? 72 * 3600e3 : tfMin >= 15 ? 24 * 3600e3 : 0;
-    if (view.tMax - view.tMin < minSpan) view.tMin = view.tMax - minSpan;
+    // v6: each timeframe gets its default span (M1 90m/M5 6h/M15 24h/H1 72h)
+    // anchored at the right edge; v5 only widened, so M5 inherited H1's
+    // 72h span and candles stayed minimum-width. Replay/orders/position/
+    // PnL/drawings untouched.
+    const nv = TickEngine.tfSwitchView(view, tfMin);
+    view.tMin = nv.tMin; view.tMax = nv.tMax;
     draw();
   });
   const setTool = t => {
@@ -506,8 +515,15 @@ function bind() {
   $('btnNew').onclick = () => newSession();
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); };
-  $('btnZoomIn').onclick = () => zoomAt(0.6);
-  $('btnZoomOut').onclick = () => zoomAt(1.7);
+  const zoomCenter = () => Math.max(view.tMin, Math.min(view.tMax, simNowMs));
+  $('btnZoomIn').onclick = () => zoomAt(0.6, zoomCenter());
+  $('btnZoomOut').onclick = () => zoomAt(1.7, zoomCenter());
+  $('btnResetView').onclick = () => {
+    view.tMax = simNowMs + 15 * 60e3;
+    view.tMin = view.tMax - TickEngine.defaultSpanMs(tfMin);
+    follow = true; $('btnFollow').classList.add('active');
+    draw();
+  };
   $('btnFollow').onclick = () => {
     follow = !follow;
     $('btnFollow').classList.toggle('active', follow);
