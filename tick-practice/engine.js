@@ -170,16 +170,74 @@
     this.checkDayLock(tMs);
   };
 
+  /* Tradovate-like click placement: type inferred from side vs last price.
+     Buy at/below last = limit, above = stop; Sell at/above = limit, below = stop. */
+  function clickOrderType(side, price, lastPrice) {
+    if (side > 0) return price <= lastPrice ? 'limit' : 'stop';
+    return price >= lastPrice ? 'limit' : 'stop';
+  }
+  Sim.prototype.placeClickOrder = function (o) {
+    if (this.lastPrice == null) return { ok: false, error: '尚無報價' };
+    if (!(o.price > 0)) return { ok: false, error: '掛單價不正確' };
+    var type = clickOrderType(o.side, o.price, this.lastPrice);
+    var slPts = o.slPts > 0 ? o.slPts : 0;
+    var tpPts = o.tpPts > 0 ? o.tpPts : 0;
+    return this.placeOrder({
+      side: o.side, type: type, price: o.price, qty: o.qty,
+      sl: slPts ? o.price - o.side * slPts : null,
+      tp: tpPts ? o.price + o.side * tpPts : null
+    });
+  };
+
+  /* Dragging the working entry line moves SL/TP with it, keeping offsets. */
   Sim.prototype.modifyOrderPrice = function (id, price) {
-    for (var i = 0; i < this.orders.length; i++)
-      if (this.orders[i].id === id) { this.orders[i].price = price; return true; }
+    for (var i = 0; i < this.orders.length; i++) {
+      var o = this.orders[i];
+      if (o.id === id) {
+        var delta = price - o.price;
+        o.price = price;
+        if (o.sl != null) o.sl += delta;
+        if (o.tp != null) o.tp += delta;
+        // crossing the last price flips limit<->stop, like a real trigger order
+        if (this.lastPrice != null) o.type = clickOrderType(o.side, o.price, this.lastPrice);
+        return true;
+      }
+    }
     return false;
   };
+  /* Independent SL/TP drag, pre-fill (working order) or post-fill (position).
+     SL may be dragged across entry (breakeven / lock-in) after fill. */
   Sim.prototype.modifyBracket = function (kind, price) {
+    if (!(price > 0)) return false;
     if (this.position) { this.position[kind] = price; return true; }
     if (this.orders.length) { this.orders[0][kind] = price; return true; }
     return false;
   };
 
-  return { Sim: Sim, SPECS: SPECS };
+  /* Decode prior-days context candles (delta-varint base64, see build/add_context.py).
+     Returns [{t,o,h,l,c}] with t = ms relative to session start (negative). */
+  function decodeContext(b64) {
+    var raw;
+    if (typeof atob === 'function') raw = atob(b64);
+    else raw = Buffer.from(b64, 'base64').toString('binary');
+    var bytes = new Uint8Array(raw.length);
+    for (var k = 0; k < raw.length; k++) bytes[k] = raw.charCodeAt(k);
+    var i = 0;
+    function rv() { var shift = 0, val = 0; while (true) { var x = bytes[i++]; val += (x & 0x7f) * Math.pow(2, shift); if (!(x & 0x80)) return val; shift += 7; } }
+    function rz() { var z = rv(); return z % 2 === 0 ? z / 2 : -(z + 1) / 2; }
+    var out = [];
+    var t = rz(), o = rz();
+    var h = o + rv(), l = o - rv(), c = o + rz();
+    out.push({ t: t, o: o / 1000, h: h / 1000, l: l / 1000, c: c / 1000 });
+    var prevT = t, prevC = c;
+    while (i < bytes.length) {
+      t = prevT + rv() * 60000;
+      o = prevC + rz(); h = o + rv(); l = o - rv(); c = o + rz();
+      out.push({ t: t, o: o / 1000, h: h / 1000, l: l / 1000, c: c / 1000 });
+      prevT = t; prevC = c;
+    }
+    return out;
+  }
+
+  return { Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType, decodeContext: decodeContext };
 });

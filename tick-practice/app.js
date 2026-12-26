@@ -1,42 +1,62 @@
 'use strict';
-/* Tick replay practice app. Data: Dukascopy CFD bid ticks (not CME). */
+/* Tick replay practice app v2. Data: Dukascopy CFD bid ticks (not CME).
+   Tradovate-like: prior-days candles, click chart to place trigger order
+   with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
+const VERSION = '2';
 const DURATION_MS = 3.5 * 3600 * 1000;
-let sessions = [], session = null, ticks = [], cursor = 0; // cursor = ticks processed
-let sim = null, playing = false, speed = 1, tfMin = 1;
+let sessions = [], session = null, ticks = [], cursor = 0;
+let ctxCandles1m = [], ctxDays = [];
+let sim = null, playing = false, speed = 1, tfMin = 5;
 let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
-let view = { pMin: 0, pMax: 1, tMin: 0, tMax: DURATION_MS };
-let drag = null; // {kind:'order'|'sl'|'tp'}
+let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
+let follow = true;
+let crosshair = null; // {x,y}
+const pointers = new Map();
+let gesture = null; // {kind:'line'|'pan'|'pinch', ...}
 
 function decodeTicks(b64) {
   const raw = atob(b64); const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   let i = 0, t = 0, p = 0; const out = [];
-  const rv = () => { let shift = 0, val = 0; while (true) { const x = bytes[i++]; val |= (x & 0x7f) << shift; if (!(x & 0x80)) return val; shift += 7; } };
-  while (i < bytes.length) { t += rv(); const z = rv(); p += (z % 2 === 0) ? (z >> 1) : -((z + 1) >> 1); out.push([t, p / 1000]); }
+  const rv = () => { let shift = 0, val = 0; while (true) { const x = bytes[i++]; val += (x & 0x7f) * Math.pow(2, shift); if (!(x & 0x80)) return val; shift += 7; } };
+  while (i < bytes.length) { t += rv(); const z = rv(); p += (z % 2 === 0) ? z / 2 : -(z + 1) / 2; out.push([t, p / 1000]); }
   return out;
+}
+/* relative London clock label: tMs from session-day 07:30; day label from ctxDays */
+function dayLabel(tMs) {
+  let lab = '本日';
+  for (const d of ctxDays) if (tMs >= d.tMs) lab = d.label;
+  return lab;
 }
 function fmtClock(ms) {
   const total = 450 * 60 + Math.floor(ms / 1000);
-  const h = String(Math.floor(total / 3600)).padStart(2, '0');
-  const m = String(Math.floor(total % 3600 / 60)).padStart(2, '0');
-  const s = String(total % 60).padStart(2, '0');
+  const daySec = ((total % 86400) + 86400) % 86400;
+  const h = String(Math.floor(daySec / 3600)).padStart(2, '0');
+  const m = String(Math.floor(daySec % 3600 / 60)).padStart(2, '0');
+  const s = String(daySec % 60).padStart(2, '0');
   return `${h}:${m}:${s}`;
 }
 function fmtUsd(v) { return (v < 0 ? '-US$' : 'US$') + Math.abs(v).toFixed(0); }
+function fmtSignedUsd(v) { return (v >= 0 ? '+' : '-') + 'US$' + Math.abs(v).toFixed(0); }
 
 async function loadSessions() {
-  const r = await fetch('data/sessions.json'); const j = await r.json();
+  const r = await fetch('data/sessions.json?v=' + VERSION); const j = await r.json();
   sessions = j.sessions;
 }
 async function newSession(meta) {
   meta = meta || sessions[Math.floor(Math.random() * sessions.length)];
-  const r = await fetch(meta.file); const j = await r.json();
+  const r = await fetch(meta.file + '?v=' + VERSION); const j = await r.json();
   session = j; ticks = decodeTicks(j.ticks);
+  ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
+  ctxDays = j.ctxDays || [];
+  // default bracket offsets per symbol
+  const sl = j.symbol === 'NQ' ? 10 : 2.5;
+  $('slPts').value = sl; $('tpPts').value = sl * 2;
   resetSim();
-  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· ${ticks.length.toLocaleString()} ticks`;
+  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
-  logLine('新場次開始（盲測）。按播放，08:00 後找機會掛單。');
+  logLine('新場次：左邊是前幾日 K 線（可拖曳往回看），按播放開始。點圖表價格位置直接掛單。');
 }
 function resetSim() {
   sim = new TickEngine.Sim(session.symbol, {
@@ -46,7 +66,9 @@ function resetSim() {
   });
   cursor = 0; simNowMs = 0; playing = false; $('btnPlay').textContent = '▶ 播放';
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
-  if (ticks.length) { $('ordPrice').value = ticks[0][1].toFixed(2); }
+  if (ticks.length) { sim.lastPrice = ticks[0][1]; sim.lastTimeMs = 0; }
+  follow = true; $('btnFollow').classList.add('active');
+  view.tMax = 15 * 60e3; view.tMin = view.tMax - 18 * 3600e3;
   updateQtyInfo(); refresh();
 }
 function advanceTo(targetMs) {
@@ -56,6 +78,11 @@ function advanceTo(targetMs) {
     sim.onTick(ticks[cursor][0], ticks[cursor][1]); cursor++;
   }
   simNowMs = targetMs;
+  if (follow) {
+    const span = view.tMax - view.tMin;
+    view.tMax = Math.max(view.tMax, simNowMs + 15 * 60e3);
+    view.tMin = view.tMax - span;
+  }
   if (targetMs >= DURATION_MS && cursor >= ticks.length) {
     sim.onTick(DURATION_MS, ticks[ticks.length - 1][1]);
     playing = false; $('btnPlay').textContent = '▶ 播放';
@@ -81,106 +108,189 @@ function logLine(text) {
   $('log').prepend(d);
 }
 
-/* ---------- chart ---------- */
-function candles() {
+/* ---------- candles: prior-days context + live session ticks ---------- */
+let candleCache = { key: '', list: [] };
+function allCandles() {
+  const key = tfMin + ':' + cursor;
+  if (candleCache.key === key) return candleCache.list;
   const step = tfMin * 60000, map = new Map();
-  for (let i = 0; i < cursor; i++) {
-    const [t, p] = ticks[i]; const k = Math.floor(t / step) * step;
-    let c = map.get(k);
-    if (!c) { c = { t: k, o: p, h: p, l: p, c: p }; map.set(k, c); }
-    c.h = Math.max(c.h, p); c.l = Math.min(c.l, p); c.c = p;
-  }
-  return [...map.values()];
+  const put = (t, o, h, l, c) => {
+    const k = Math.floor(t / step) * step;
+    let x = map.get(k);
+    if (!x) { x = { t: k, o, h, l, c }; map.set(k, x); }
+    x.h = Math.max(x.h, h); x.l = Math.min(x.l, l); x.c = c;
+  };
+  for (const c of ctxCandles1m) put(c.t, c.o, c.h, c.l, c.c);
+  for (let i = 0; i < cursor; i++) { const [t, p] = ticks[i]; put(t, p, p, p, p); }
+  const list = [...map.values()].sort((a, b) => a.t - b.t);
+  candleCache = { key, list };
+  return list;
 }
-function draw() {
-  const cv = $('chart'), ctx = cv.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  const W = cv.clientWidth, H = cv.clientHeight;
-  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
-  const cs = candles();
-  const axisW = 64, plotW = W - axisW, plotH = H - 22;
-  // time window: show up to now, min 60min span, max full session
-  const span = Math.max(60 * 60000, Math.min(DURATION_MS, simNowMs + 15 * 60000));
-  view.tMax = Math.min(DURATION_MS, Math.max(span, simNowMs + 5 * 60000));
-  view.tMin = view.tMax - span;
-  let pMin = Infinity, pMax = -Infinity;
-  for (const c of cs) if (c.t >= view.tMin - tfMin * 60000) { pMin = Math.min(pMin, c.l); pMax = Math.max(pMax, c.h); }
-  const lines = orderLines();
-  for (const L of lines) { pMin = Math.min(pMin, L.price); pMax = Math.max(pMax, L.price); }
-  if (!isFinite(pMin)) { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
-  const pad = (pMax - pMin) * 0.12 + 1; pMin -= pad; pMax += pad;
-  view.pMin = pMin; view.pMax = pMax; view.plotW = plotW; view.plotH = plotH;
-  const X = t => (t - view.tMin) / (view.tMax - view.tMin) * plotW;
-  const Y = p => plotH - (p - pMin) / (pMax - pMin) * plotH;
-  view.X = X; view.Y = Y;
-  // grid + price axis
-  ctx.font = '11px sans-serif';
-  const rawStep = (pMax - pMin) / 8, mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
-  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= rawStep) || 10 * mag;
-  ctx.strokeStyle = '#21262d'; ctx.fillStyle = '#8b949e';
-  for (let p = Math.ceil(pMin / step) * step; p <= pMax; p += step) {
-    ctx.beginPath(); ctx.moveTo(0, Y(p)); ctx.lineTo(plotW, Y(p)); ctx.stroke();
-    ctx.fillText(p.toFixed(step < 1 ? 2 : 0), plotW + 6, Y(p) + 4);
-  }
-  // time axis every 30min
-  for (let t = 0; t <= DURATION_MS; t += 30 * 60000) {
-    if (t < view.tMin || t > view.tMax) continue;
-    ctx.fillText(fmtClock(t).slice(0, 5), X(t) - 14, H - 6);
-    ctx.strokeStyle = '#1a1f27'; ctx.beginPath(); ctx.moveTo(X(t), 0); ctx.lineTo(X(t), plotH); ctx.stroke();
-  }
-  // 08:00 marker
-  const t8 = 30 * 60000;
-  if (t8 >= view.tMin && t8 <= view.tMax) {
-    ctx.strokeStyle = '#d29922'; ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(X(t8), 0); ctx.lineTo(X(t8), plotH); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle = '#d29922'; ctx.fillText('08:00', X(t8) + 3, 14);
-  }
-  // candles
-  const cw = Math.max(2, (tfMin * 60000) / (view.tMax - view.tMin) * plotW * 0.7);
-  for (const c of cs) {
-    const x = X(c.t + tfMin * 30000); if (x < -cw || x > plotW + cw) continue;
-    const up = c.c >= c.o; ctx.strokeStyle = ctx.fillStyle = up ? '#3fb950' : '#f85149';
-    ctx.beginPath(); ctx.moveTo(x, Y(c.h)); ctx.lineTo(x, Y(c.l)); ctx.stroke();
-    const y1 = Y(Math.max(c.o, c.c)), y2 = Y(Math.min(c.o, c.c));
-    ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
-  }
-  // last price
-  if (sim && sim.lastPrice != null) {
-    ctx.strokeStyle = '#58a6ff'; ctx.setLineDash([2, 3]);
-    ctx.beginPath(); ctx.moveTo(0, Y(sim.lastPrice)); ctx.lineTo(plotW, Y(sim.lastPrice)); ctx.stroke();
-    ctx.setLineDash([]); ctx.fillStyle = '#58a6ff';
-    ctx.fillText(sim.lastPrice.toFixed(2), plotW + 6, Y(sim.lastPrice) + 4);
-  }
-  // order / bracket lines
-  for (const L of lines) {
-    ctx.strokeStyle = L.color; ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.moveTo(0, Y(L.price)); ctx.lineTo(plotW, Y(L.price)); ctx.stroke();
-    ctx.lineWidth = 1; ctx.fillStyle = L.color;
-    ctx.fillText(`${L.label} ${L.price.toFixed(2)}`, 8, Y(L.price) - 4);
-  }
+
+/* ---------- order lines with $/R labels ---------- */
+function bracketLabel(kind, price, refEntry, qty, sideSign, initialRiskUsd) {
+  const usd = (price - refEntry) * sideSign * sim.spec.dollarPerPt * qty;
+  const r = initialRiskUsd > 0 ? usd / initialRiskUsd : null;
+  return `${kind === 'sl' ? '停損' : '停利'} ${price.toFixed(2)} ${fmtSignedUsd(usd)}${r != null ? ' (' + (r >= 0 ? '+' : '') + r.toFixed(2) + 'R)' : ''}`;
 }
 function orderLines() {
   const out = [];
   if (!sim) return out;
   if (sim.orders.length) {
     const o = sim.orders[0];
-    out.push({ kind: 'order', price: o.price, color: '#58a6ff', label: (o.side > 0 ? '買' : '賣') + (o.type === 'limit' ? '限價' : '觸價') + '×' + o.qty });
-    if (o.sl) out.push({ kind: 'sl', price: o.sl, color: '#f85149', label: '停損' });
-    if (o.tp) out.push({ kind: 'tp', price: o.tp, color: '#3fb950', label: '停利' });
+    const risk = o.sl != null ? Math.abs(o.price - o.sl) * sim.spec.dollarPerPt * o.qty : 0;
+    out.push({
+      kind: 'order', price: o.price, color: '#58a6ff',
+      label: `${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} ×${o.qty} @ ${o.price.toFixed(2)}`
+    });
+    if (o.sl != null) out.push({ kind: 'sl', price: o.sl, color: '#f85149', label: bracketLabel('sl', o.sl, o.price, o.qty, o.side, risk) });
+    if (o.tp != null) out.push({ kind: 'tp', price: o.tp, color: '#3fb950', label: bracketLabel('tp', o.tp, o.price, o.qty, o.side, risk) });
   }
   if (sim.position) {
     const p = sim.position;
-    out.push({ kind: 'entry', price: p.entry, color: '#e6edf3', label: (p.side > 0 ? '多' : '空') + '×' + p.qty + ' 進場' });
-    if (p.sl) out.push({ kind: 'sl', price: p.sl, color: '#f85149', label: '停損' });
-    if (p.tp) out.push({ kind: 'tp', price: p.tp, color: '#3fb950', label: '停利' });
+    out.push({
+      kind: 'entry', price: p.entry, color: '#e6edf3',
+      label: `${p.side > 0 ? '多' : '空'} ×${p.qty} 進場 ${p.entry.toFixed(2)} 浮動 ${fmtSignedUsd(sim.unrealizedUsd())}`
+    });
+    if (p.sl != null) out.push({ kind: 'sl', price: p.sl, color: '#f85149', label: bracketLabel('sl', p.sl, p.entry, p.qty, p.side, p.initialRiskUsd) });
+    if (p.tp != null) out.push({ kind: 'tp', price: p.tp, color: '#3fb950', label: bracketLabel('tp', p.tp, p.entry, p.qty, p.side, p.initialRiskUsd) });
   }
   return out;
+}
+
+/* ---------- chart ---------- */
+function draw() {
+  const cv = $('chart'), ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = W * dpr; cv.height = H * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
+  const axisW = 68, plotW = W - axisW, plotH = H - 24;
+  const cs = allCandles();
+  const stepMs = tfMin * 60000;
+  let pMin = Infinity, pMax = -Infinity;
+  for (const c of cs) {
+    if (c.t + stepMs < view.tMin || c.t > view.tMax) continue;
+    pMin = Math.min(pMin, c.l); pMax = Math.max(pMax, c.h);
+  }
+  const lines = orderLines();
+  for (const L of lines) { pMin = Math.min(pMin, L.price); pMax = Math.max(pMax, L.price); }
+  if (sim && sim.lastPrice != null) { pMin = Math.min(pMin, sim.lastPrice); pMax = Math.max(pMax, sim.lastPrice); }
+  if (!isFinite(pMin)) { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
+  if (pMax - pMin < 1) { pMax += 0.5; pMin -= 0.5; }
+  const pad = (pMax - pMin) * 0.10; pMin -= pad; pMax += pad;
+  view.pMin = pMin; view.pMax = pMax; view.plotW = plotW; view.plotH = plotH;
+  const X = t => (t - view.tMin) / (view.tMax - view.tMin) * plotW;
+  const Y = p => plotH - (p - pMin) / (pMax - pMin) * plotH;
+  view.X = X; view.Y = Y;
+  ctx.font = '11px sans-serif';
+  // price grid + axis
+  const rawStep = (pMax - pMin) / 8, mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= rawStep) || 10 * mag;
+  ctx.strokeStyle = '#21262d'; ctx.fillStyle = '#8b949e'; ctx.lineWidth = 1;
+  for (let p = Math.ceil(pMin / step) * step; p <= pMax; p += step) {
+    ctx.beginPath(); ctx.moveTo(0, Y(p)); ctx.lineTo(plotW, Y(p)); ctx.stroke();
+    ctx.fillText(p.toFixed(step < 1 ? 2 : 0), plotW + 6, Y(p) + 4);
+  }
+  // time grid: choose spacing by span
+  const spanH = (view.tMax - view.tMin) / 3600e3;
+  const tStep = spanH > 48 ? 12 * 3600e3 : spanH > 12 ? 3 * 3600e3 : spanH > 4 ? 3600e3 : 30 * 60e3;
+  ctx.fillStyle = '#8b949e';
+  for (let t = Math.ceil(view.tMin / tStep) * tStep; t <= view.tMax; t += tStep) {
+    ctx.strokeStyle = '#1a1f27';
+    ctx.beginPath(); ctx.moveTo(X(t), 0); ctx.lineTo(X(t), plotH); ctx.stroke();
+    ctx.fillText(fmtClock(t).slice(0, 5), X(t) - 14, H - 7);
+  }
+  // day separators with relative labels
+  for (const d of ctxDays) {
+    if (d.tMs < view.tMin || d.tMs > view.tMax) continue;
+    ctx.strokeStyle = '#30363d'; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(X(d.tMs), 0); ctx.lineTo(X(d.tMs), plotH); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = '#8b949e'; ctx.fillText(d.label, X(d.tMs) + 4, 14);
+  }
+  // session markers: 07:30 start, 08:00 open, 11:00 end
+  const marks = [[0, '07:30', '#58a6ff'], [30 * 60e3, '08:00 開盤', '#d29922'], [DURATION_MS, '11:00', '#f85149']];
+  for (const [t, lab, col] of marks) {
+    if (t < view.tMin || t > view.tMax) continue;
+    ctx.strokeStyle = col; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(X(t), 0); ctx.lineTo(X(t), plotH); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = col; ctx.fillText(lab, X(t) + 3, 26);
+  }
+  // candles (prior days dimmer)
+  const cw = Math.max(1.5, stepMs / (view.tMax - view.tMin) * plotW * 0.7);
+  for (const c of cs) {
+    const x = X(c.t + stepMs / 2); if (x < -cw || x > plotW + cw) continue;
+    const up = c.c >= c.o;
+    ctx.globalAlpha = c.t < 0 ? 0.55 : 1;
+    ctx.strokeStyle = ctx.fillStyle = up ? '#3fb950' : '#f85149';
+    ctx.beginPath(); ctx.moveTo(x, Y(c.h)); ctx.lineTo(x, Y(c.l)); ctx.stroke();
+    const y1 = Y(Math.max(c.o, c.c)), y2 = Y(Math.min(c.o, c.c));
+    ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
+  }
+  ctx.globalAlpha = 1;
+  // last price line + tag
+  if (sim && sim.lastPrice != null) {
+    const y = Y(sim.lastPrice);
+    ctx.strokeStyle = '#58a6ff'; ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = '#1f6feb'; ctx.fillRect(plotW + 1, y - 9, axisW - 2, 18);
+    ctx.fillStyle = '#fff'; ctx.fillText(sim.lastPrice.toFixed(2), plotW + 6, y + 4);
+  }
+  // order / bracket lines with label boxes (draggable)
+  ctx.font = 'bold 11.5px sans-serif';
+  for (const L of lines) {
+    const y = Y(L.price);
+    if (y < -20 || y > plotH + 20) continue;
+    ctx.strokeStyle = L.color; ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.lineWidth = 1;
+    const tw = ctx.measureText(L.label).width + 12;
+    ctx.fillStyle = L.color;
+    ctx.beginPath(); ctx.roundRect(Math.max(2, plotW - tw - 4), y - 10, tw, 20, 4); ctx.fill();
+    ctx.fillStyle = '#0d1117';
+    ctx.fillText(L.label, Math.max(8, plotW - tw + 2), y + 4);
+    // drag handle grip on left
+    if (L.kind !== 'entry') {
+      ctx.fillStyle = L.color; ctx.beginPath(); ctx.roundRect(2, y - 10, 18, 20, 4); ctx.fill();
+      ctx.fillStyle = '#0d1117'; ctx.fillText('↕', 6, y + 4);
+    }
+  }
+  ctx.font = '11px sans-serif';
+  // crosshair
+  if (crosshair && crosshair.x <= plotW && crosshair.y <= plotH) {
+    const { x, y } = crosshair;
+    ctx.strokeStyle = '#484f58'; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
+    const p = priceAtY(y), t = view.tMin + x / plotW * (view.tMax - view.tMin);
+    ctx.fillStyle = '#30363d'; ctx.fillRect(plotW + 1, y - 9, axisW - 2, 18);
+    ctx.fillStyle = '#e6edf3'; ctx.fillText(p.toFixed(2), plotW + 6, y + 4);
+    const lab = `${dayLabel(t)} ${fmtClock(t).slice(0, 5)}`;
+    const tw = ctx.measureText(lab).width + 10;
+    ctx.fillStyle = '#30363d'; ctx.fillRect(Math.min(x, plotW - tw), plotH + 2, tw, 18);
+    ctx.fillStyle = '#e6edf3'; ctx.fillText(lab, Math.min(x, plotW - tw) + 5, plotH + 15);
+  }
 }
 function priceAtY(y) {
   const p = view.pMin + (view.plotH - y) / view.plotH * (view.pMax - view.pMin);
   return Math.round(p / 0.25) * 0.25;
+}
+
+/* ---------- click-to-place ---------- */
+function clickPlace(price) {
+  if (!sim) return;
+  sim.riskBudget = +$('riskBudget').value || 200;
+  const qty = Math.max(1, Math.floor(+$('qty').value || 1));
+  const r = sim.placeClickOrder({
+    side, price, qty,
+    slPts: +$('slPts').value || 0,
+    tpPts: +$('tpPts').value || 0
+  });
+  if (!r.ok) { logLine('⚠ ' + r.error); return; }
+  const o = r.order;
+  logLine(`[${fmtClock(simNowMs)}] 圖上掛單：${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} @ ${o.price.toFixed(2)} ×${o.qty}` +
+    (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（拖線可改價）');
+  refresh();
 }
 
 /* ---------- UI refresh ---------- */
@@ -199,8 +309,8 @@ function refresh() {
   if (sim && sim.orders.length) {
     const o = sim.orders[0];
     $('orderInfo').textContent = `掛單：${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} @ ${o.price.toFixed(2)} ×${o.qty}` +
-      (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（可拖曳圖上線改價）';
-  } else $('orderInfo').textContent = sim && sim.position ? '持倉中（停損/停利線可拖曳）' : '無掛單';
+      (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（拖曳圖上線改價）';
+  } else $('orderInfo').textContent = sim && sim.position ? '持倉中（停損/停利線可拖曳，停損可拖過進場價保本）' : '無掛單 — 點圖表價格位置直接掛單';
 }
 function updateQtyInfo() {
   if (!session) return;
@@ -244,10 +354,26 @@ function renderHist() {
     `<td class="${h.realizedUsd >= 0 ? 'pos' : 'neg'}">${fmtUsd(h.realizedUsd)}</td><td>${h.totalR >= 0 ? '+' : ''}${h.totalR.toFixed(2)}</td></tr>`).join('');
 }
 
+/* ---------- zoom / pan helpers ---------- */
+function zoomAt(factor, centerT) {
+  const span = view.tMax - view.tMin;
+  const newSpan = Math.min(5 * 24 * 3600e3, Math.max(5 * 60e3, span * factor));
+  const c = centerT != null ? centerT : (view.tMin + view.tMax) / 2;
+  const ratio = (c - view.tMin) / span;
+  view.tMin = c - ratio * newSpan; view.tMax = view.tMin + newSpan;
+  draw();
+}
+function jumpToNow() {
+  const span = view.tMax - view.tMin;
+  view.tMax = simNowMs + 15 * 60e3; view.tMin = view.tMax - span;
+  follow = true; $('btnFollow').classList.add('active');
+  draw();
+}
+
 /* ---------- events ---------- */
 function bind() {
   $('btnPlay').onclick = () => {
-    if (simNowMs >= DURATION_MS) { resetSim(); }
+    if (simNowMs >= DURATION_MS) { resetSim(); sessionSaved = false; }
     playing = !playing; $('btnPlay').textContent = playing ? '⏸ 暫停' : '▶ 播放';
   };
   document.querySelectorAll('.spd').forEach(b => b.onclick = () => {
@@ -264,23 +390,42 @@ function bind() {
   $('btnNew').onclick = () => newSession();
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); };
-  $('sideBuy').onclick = () => { side = 1; $('sideBuy').classList.add('active'); $('sideSell').classList.remove('active'); };
-  $('sideSell').onclick = () => { side = -1; $('sideSell').classList.add('active'); $('sideBuy').classList.remove('active'); };
-  ['slPts', 'riskBudget'].forEach(id => $(id).oninput = updateQtyInfo);
+  $('btnZoomIn').onclick = () => zoomAt(0.6);
+  $('btnZoomOut').onclick = () => zoomAt(1.7);
+  $('btnFollow').onclick = () => {
+    follow = !follow;
+    $('btnFollow').classList.toggle('active', follow);
+    if (follow) jumpToNow();
+  };
+  $('btnNow').onclick = jumpToNow;
+  const setSide = s => {
+    side = s;
+    $('sideBuy').classList.toggle('active', s > 0);
+    $('sideSell').classList.toggle('active', s < 0);
+    $('modeHint').textContent = s > 0
+      ? '點擊掛單模式：買進 — 點現價下方＝買限價，點上方＝買觸價'
+      : '點擊掛單模式：賣出 — 點現價上方＝賣限價，點下方＝賣觸價';
+  };
+  $('sideBuy').onclick = () => setSide(1);
+  $('sideSell').onclick = () => setSide(-1);
+  setSide(1);
+  $('slPts').oninput = () => {
+    const sl = +$('slPts').value || 0;
+    if (sl > 0) $('tpPts').value = sl * 2;
+    updateQtyInfo();
+  };
+  $('riskBudget').oninput = updateQtyInfo;
   $('profitTarget').onchange = () => { if (sim) sim.dayProfitTarget = +$('profitTarget').value; };
-  $('btnPlace').onclick = () => {
-    const type = $('ordType').value;
-    const price = type === 'market' ? (sim.lastPrice || 0) : +$('ordPrice').value;
-    const slPts = +$('slPts').value || 0, tpPts = +$('tpPts').value || 0;
-    sim.riskBudget = +$('riskBudget').value || 200;
+  $('btnMarket').onclick = () => {
+    if (!sim || sim.lastPrice == null) return;
+    const price = sim.lastPrice;
     const r = sim.placeOrder({
-      side, type, price, qty: Math.max(1, Math.floor(+$('qty').value || 1)),
-      sl: slPts > 0 ? price - side * slPts : null,
-      tp: tpPts > 0 ? price + side * tpPts : null
+      side, type: 'market', price, qty: Math.max(1, Math.floor(+$('qty').value || 1)),
+      sl: (+$('slPts').value || 0) > 0 ? price - side * (+$('slPts').value) : null,
+      tp: (+$('tpPts').value || 0) > 0 ? price + side * (+$('tpPts').value) : null
     });
-    if (!r.ok) { alert(r.error); return; }
-    if (type === 'market') logLine(`[${fmtClock(simNowMs)}] 市價成交 @ ${r.fillPrice.toFixed(2)}`);
-    else logLine(`[${fmtClock(simNowMs)}] 掛單送出 @ ${price.toFixed(2)}`);
+    if (!r.ok) { logLine('⚠ ' + r.error); return; }
+    logLine(`[${fmtClock(simNowMs)}] 市價成交 @ ${r.fillPrice.toFixed(2)}`);
     refresh();
   };
   $('btnCancel').onclick = () => { if (sim.orders.length) { sim.cancelOrder(sim.orders[0].id); logLine('取消掛單'); refresh(); } };
@@ -295,20 +440,74 @@ function bind() {
   const cv = $('chart');
   const posOf = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   cv.addEventListener('pointerdown', e => {
-    const { y } = posOf(e);
-    for (const L of orderLines()) {
-      if (L.kind !== 'entry' && Math.abs(view.Y(L.price) - y) < 8) { drag = L; cv.setPointerCapture(e.pointerId); return; }
+    const p = posOf(e);
+    pointers.set(e.pointerId, p);
+    cv.setPointerCapture(e.pointerId);
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      gesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), span: view.tMax - view.tMin, midT: view.tMin + ((a.x + b.x) / 2) / view.plotW * (view.tMax - view.tMin) };
+      return;
     }
-    $('ordPrice').value = priceAtY(y).toFixed(2);
+    // order line drag takes priority
+    for (const L of orderLines()) {
+      if (L.kind !== 'entry' && Math.abs(view.Y(L.price) - p.y) < 11 && p.x <= view.plotW) {
+        gesture = { kind: 'line', line: L, moved: false };
+        return;
+      }
+    }
+    gesture = { kind: 'pan', startX: p.x, startY: p.y, tMin: view.tMin, tMax: view.tMax, moved: false };
   });
   cv.addEventListener('pointermove', e => {
-    if (!drag) return;
-    const p = priceAtY(posOf(e).y);
-    if (drag.kind === 'order') sim.modifyOrderPrice(sim.orders[0].id, p);
-    else sim.modifyBracket(drag.kind, p);
-    refresh();
+    const p = posOf(e);
+    crosshair = p;
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, p);
+    if (!gesture) { draw(); return; }
+    if (gesture.kind === 'pinch' && pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (dist > 0) {
+        const newSpan = Math.min(5 * 24 * 3600e3, Math.max(5 * 60e3, gesture.span * gesture.dist / dist));
+        const ratio = (gesture.midT - view.tMin) / (view.tMax - view.tMin);
+        view.tMin = gesture.midT - ratio * newSpan; view.tMax = view.tMin + newSpan;
+      }
+      draw(); return;
+    }
+    if (gesture.kind === 'line') {
+      gesture.moved = true;
+      const price = priceAtY(p.y);
+      if (gesture.line.kind === 'order') sim.modifyOrderPrice(sim.orders[0].id, price);
+      else sim.modifyBracket(gesture.line.kind, price);
+      refresh(); return;
+    }
+    if (gesture.kind === 'pan') {
+      const dx = p.x - gesture.startX;
+      if (Math.abs(dx) > 6 || Math.abs(p.y - gesture.startY) > 6) gesture.moved = true;
+      if (gesture.moved) {
+        const dt = -dx / view.plotW * (gesture.tMax - gesture.tMin);
+        view.tMin = gesture.tMin + dt; view.tMax = gesture.tMax + dt;
+        if (follow) { follow = false; $('btnFollow').classList.remove('active'); }
+      }
+      draw();
+    }
   });
-  cv.addEventListener('pointerup', () => { drag = null; });
+  const endPointer = e => {
+    const p = posOf(e);
+    pointers.delete(e.pointerId);
+    if (!gesture) return;
+    if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) {
+      clickPlace(priceAtY(p.y)); // tap/click without drag = place order
+    }
+    if (pointers.size === 0) gesture = null;
+  };
+  cv.addEventListener('pointerup', endPointer);
+  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); if (!pointers.size) gesture = null; });
+  cv.addEventListener('pointerleave', () => { crosshair = null; draw(); });
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const p = posOf(e);
+    const centerT = view.tMin + p.x / view.plotW * (view.tMax - view.tMin);
+    zoomAt(e.deltaY > 0 ? 1.2 : 0.83, centerT);
+  }, { passive: false });
   window.addEventListener('resize', draw);
 }
 

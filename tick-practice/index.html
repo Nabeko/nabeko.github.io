@@ -46,7 +46,7 @@ td:first-child,th:first-child{text-align:left}
 <header>
   <h1>🎯 Tick 掛單練習</h1>
   <span class="badge" id="symBadge">載入中…</span>
-  <span class="badge">歐盤 07:30–11:00 London（盲測，日期隱藏）</span>
+  <span class="badge">前 3 日 K 線 + 歐盤 07:30–11:00 London 回放（盲測，日期隱藏）</span>
   <span class="badge warn">練習用 · Dukascopy CFD bid tick · 非 CME 真期貨</span>
 </header>
 <main>
@@ -70,8 +70,15 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnStepTick">逐 tick</button>
       <button id="btnStep10">+10 秒</button>
       <span style="flex:1"></span>
-      <button data-tf="1" class="tf active">M1</button>
-      <button data-tf="5" class="tf">M5</button>
+      <button data-tf="1" class="tf">M1</button>
+      <button data-tf="5" class="tf active">M5</button>
+      <button id="btnZoomIn">＋放大</button>
+      <button id="btnZoomOut">－縮小</button>
+      <button id="btnFollow" class="active">跟隨最新</button>
+      <button id="btnNow">回到現在</button>
+    </div>
+    <div class="row">
+      <b id="modeHint" style="color:var(--blue)"></b>
     </div>
     <div class="row">
       <button id="btnNew">🎲 新隨機場次</button>
@@ -79,7 +86,7 @@ td:first-child,th:first-child{text-align:left}
       <button id="btnReveal">👁 揭曉日期</button>
       <span id="revealInfo" class="muted"></span>
     </div>
-    <p class="note">操作：<b>點圖表</b>設定掛單價；掛單後可<b>拖曳</b>圖上的進場／停損／停利線改價。08:00 後為主要練習窗，11:00 自動平倉並取消掛單。</p>
+    <p class="note">操作（像 Tradovate）：<b>點圖表價格位置直接掛單</b>，停損／停利線同時出現在圖上；<b>拖曳</b>進場線移動掛單（停損停利跟著移），停損／停利線也可單獨拖，成交後仍可拖（停損可拖過進場價保本）。<b>拖曳圖表空白處</b>左右平移看前幾日 K 線，滾輪／雙指縮放。08:00 後為主要練習窗，11:00 自動平倉並取消掛單。</p>
     <h3>事件紀錄</h3>
     <div id="log"></div>
   </section>
@@ -89,14 +96,8 @@ td:first-child,th:first-child{text-align:left}
     <div class="row">
       <button id="sideBuy" class="buy active">買進做多</button>
       <button id="sideSell" class="sell">賣出做空</button>
-      <select id="ordType">
-        <option value="limit">限價 Limit</option>
-        <option value="stop">觸價 Stop</option>
-        <option value="market">市價 Market</option>
-      </select>
     </div>
     <div class="row">
-      <label>掛單價<input id="ordPrice" type="number" step="0.25"></label>
       <label>停損距離（點）<input id="slPts" type="number" step="0.25" value="10"></label>
       <label>停利距離（點）<input id="tpPts" type="number" step="0.25" value="20"></label>
     </div>
@@ -106,8 +107,9 @@ td:first-child,th:first-child{text-align:left}
     </div>
     <div class="note" id="qtyInfo"></div>
     <div class="row">
-      <button id="btnPlace" class="buy" style="flex:1">送出訂單</button>
+      <button id="btnMarket" style="flex:1">市價進場（依買/賣模式）</button>
     </div>
+    <p class="note">掛觸價/限價單不用按鈕：選好買進或賣出模式，直接點圖表價格位置即可，單型自動判斷（買：現價下=限價、上=觸價；賣：現價上=限價、下=觸價）。</p>
     <div class="row">
       <button id="btnCancel">取消掛單</button>
       <button id="btnFlat">全部平倉</button>
@@ -134,7 +136,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js"></script>
-<script src="app.js"></script>
+<script src="engine.js?v=2"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
