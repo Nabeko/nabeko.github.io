@@ -1,9 +1,10 @@
 'use strict';
-/* Tick replay practice app v4 (M1/M5/M15/H1) (Tradovate order buttons above chart). Data: Dukascopy CFD bid ticks (not CME).
+/* Tick replay practice app v5 (drawing tools, lines in data coordinates
+   shown identically on M1/M5/M15/H1). Data: Dukascopy CFD bid ticks (not CME).
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '4';
+const VERSION = '5';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -15,7 +16,38 @@ let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, pl
 let follow = true;
 let crosshair = null; // {x,y}
 const pointers = new Map();
-let gesture = null; // {kind:'line'|'pan'|'pinch', ...}
+let gesture = null; // {kind:'line'|'pan'|'pinch'|'drawing', ...}
+/* v5 drawings: data coordinates (tMs rel. 07:30 + price), per-session
+   localStorage, rendered identically at every timeframe. */
+let tool = 'cursor'; // 'cursor' | 'hline' | 'trend'
+let drawings = [], selectedDrawingId = null, pendingTrend = null; // {tMs,price}
+const DRAW_KEY = 'tickPracticeDrawingsV1';
+function loadAllDrawings() { try { return JSON.parse(localStorage.getItem(DRAW_KEY)) || {}; } catch { return {}; } }
+function loadDrawingsFor(id) {
+  const all = loadAllDrawings();
+  drawings = TickEngine.deserializeDrawings(JSON.stringify(all[id] || []));
+  selectedDrawingId = null; pendingTrend = null;
+}
+function saveDrawings() {
+  if (!session) return;
+  const all = loadAllDrawings();
+  all[session.id] = JSON.parse(TickEngine.serializeDrawings(drawings));
+  localStorage.setItem(DRAW_KEY, JSON.stringify(all));
+}
+function selectedDrawing() { return drawings.find(d => d.id === selectedDrawingId) || null; }
+function updateDrawHint() {
+  const el = $('drawHint'); if (!el) return;
+  const n = drawings.length;
+  if (tool === 'hline') el.textContent = `水平線模式：點圖表任一價格放一條水平線（所有週期都看得到）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
+  else if (tool === 'trend') el.textContent = pendingTrend
+    ? '趨勢線：已定第一點，再點第二點完成（線會向右延伸）。按「游標/下單」取消/結束。'
+    : `趨勢線模式：點兩下定兩點（所有週期都看得到）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
+  else el.textContent = n
+    ? `游標/下單模式：點圖掛單；點已畫的線可選取拖曳移動。已畫 ${n} 條（所有週期顯示）。`
+    : '游標/下單模式：點圖掛單。要畫支撐壓力/趨勢線，選上方「水平線」或「趨勢線」。';
+  $('btnDelDrawing').disabled = !selectedDrawing();
+  $('btnClearDrawings').disabled = !drawings.length;
+}
 
 function decodeTicks(b64) {
   const raw = atob(b64); const bytes = new Uint8Array(raw.length);
@@ -50,6 +82,7 @@ async function newSession(meta) {
   meta = meta || sessions[Math.floor(Math.random() * sessions.length)];
   const r = await fetch(meta.file + '?v=' + VERSION); const j = await r.json();
   session = j; ticks = decodeTicks(j.ticks);
+  loadDrawingsFor(j.id); updateDrawHint();
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
   ctxDays = j.ctxDays || [];
   // default bracket offsets per symbol
@@ -170,6 +203,10 @@ function draw() {
   }
   const lines = orderLines();
   for (const L of lines) { pMin = Math.min(pMin, L.price); pMax = Math.max(pMax, L.price); }
+  for (const d of drawings) { // keep drawn lines visible at every timeframe
+    if (d.kind === 'hline') { pMin = Math.min(pMin, d.p); pMax = Math.max(pMax, d.p); }
+    else { pMin = Math.min(pMin, d.p1, d.p2); pMax = Math.max(pMax, d.p1, d.p2); }
+  }
   if (sim && sim.lastPrice != null) { pMin = Math.min(pMin, sim.lastPrice); pMax = Math.max(pMax, sim.lastPrice); }
   if (!isFinite(pMin)) { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
   if (pMax - pMin < 1) { pMax += 0.5; pMin -= 0.5; }
@@ -224,6 +261,46 @@ function draw() {
     ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
   }
   ctx.globalAlpha = 1;
+  // v5 drawings (data coords -> same place at M1/M5/M15/H1), under order lines
+  for (const d of drawings) {
+    const sel = d.id === selectedDrawingId;
+    if (d.kind === 'hline') {
+      const y = Y(d.p);
+      ctx.strokeStyle = '#39c5cf'; ctx.lineWidth = sel ? 3 : 1.8;
+      ctx.setLineDash([8, 4]);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#0e4a52'; ctx.fillRect(plotW + 1, y - 9, axisW - 2, 18);
+      ctx.fillStyle = '#7ee8f2'; ctx.fillText(d.p.toFixed(2), plotW + 6, y + 4);
+      if (sel) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(plotW / 2, y, 5, 0, 7); ctx.fill(); }
+    } else {
+      const x1 = X(d.t1), y1 = Y(d.p1), x2 = X(d.t2), y2 = Y(d.p2);
+      // ray extension to right edge (or left if drawn right-to-left)
+      let xe = x2, ye = y2;
+      if (x2 !== x1) {
+        const dir = x2 > x1 ? 1 : -1;
+        xe = dir > 0 ? plotW : 0;
+        ye = y1 + (y2 - y1) * (xe - x1) / (x2 - x1);
+      }
+      ctx.strokeStyle = '#e3b341'; ctx.lineWidth = sel ? 3 : 2;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(xe, ye); ctx.stroke(); ctx.lineWidth = 1;
+      for (const [hx, hy, hp] of [[x1, y1, d.p1], [x2, y2, d.p2]]) {
+        ctx.fillStyle = sel ? '#fff' : '#e3b341';
+        ctx.beginPath(); ctx.arc(hx, hy, sel ? 6 : 4, 0, 7); ctx.fill();
+        ctx.strokeStyle = '#0d1117'; ctx.stroke();
+        if (sel) { ctx.fillStyle = '#e3b341'; ctx.fillText(hp.toFixed(2), hx + 8, hy - 8); }
+      }
+    }
+  }
+  if (pendingTrend) { // first trend point + preview to crosshair
+    const x = X(pendingTrend.tMs), y = Y(pendingTrend.price);
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#e3b341'; ctx.stroke();
+    if (crosshair) {
+      ctx.strokeStyle = '#e3b341'; ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(crosshair.x, crosshair.y); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
   // last price line + tag
   if (sim && sim.lastPrice != null) {
     const y = Y(sim.lastPrice);
@@ -269,6 +346,15 @@ function draw() {
 function priceAtY(y) {
   const p = view.pMin + (view.plotH - y) / view.plotH * (view.pMax - view.pMin);
   return Math.round(p / 0.25) * 0.25;
+}
+function timeAtX(x) { // snap drawing times to whole minutes (clean across TFs)
+  return Math.round((view.tMin + x / view.plotW * (view.tMax - view.tMin)) / 60000) * 60000;
+}
+function drawingTol() { // ~14px touch tolerance in data units
+  return {
+    tolPrice: 14 / view.plotH * (view.pMax - view.pMin),
+    tolTimeMs: 14 / view.plotW * (view.tMax - view.tMin)
+  };
 }
 
 /* ---------- click-to-place ---------- */
@@ -336,6 +422,7 @@ function finishSession() {
     at: new Date().toISOString(), symbol: session.symbol,
     reveal: revealed ? atob(session.reveal) : null,
     trades: sim.trades, realizedUsd: sim.realizedUsd, totalR,
+    drawings: JSON.parse(TickEngine.serializeDrawings(drawings)),
     locked: sim.locked, lockReason: sim.lockReason
   });
   localStorage.setItem(HIST_KEY, JSON.stringify(hist));
@@ -395,6 +482,25 @@ function bind() {
     if (view.tMax - view.tMin < minSpan) view.tMin = view.tMax - minSpan;
     draw();
   });
+  const setTool = t => {
+    tool = t; pendingTrend = null;
+    document.querySelectorAll('.tool').forEach(x => x.classList.toggle('active', x.dataset.tool === t));
+    updateDrawHint(); draw();
+  };
+  document.querySelectorAll('.tool').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+  $('btnDelDrawing').onclick = () => {
+    const d = selectedDrawing(); if (!d) return;
+    drawings = drawings.filter(x => x.id !== d.id);
+    selectedDrawingId = null; saveDrawings(); updateDrawHint();
+    logLine('已刪除選取的畫線'); draw();
+  };
+  $('btnClearDrawings').onclick = () => {
+    if (!drawings.length) return;
+    if (!confirm(`確定清除本場全部 ${drawings.length} 條畫線？`)) return;
+    drawings = []; selectedDrawingId = null; pendingTrend = null;
+    saveDrawings(); updateDrawHint(); logLine('已清除全部畫線'); draw();
+  };
+  updateDrawHint();
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
   $('btnNew').onclick = () => newSession();
@@ -454,7 +560,11 @@ function bind() {
     refresh();
   };
   $('btnExport').onclick = () => {
-    const blob = new Blob([localStorage.getItem(HIST_KEY) || '[]'], { type: 'application/json' });
+    const payload = JSON.stringify({
+      history: loadHist(),
+      drawingsBySession: loadAllDrawings()
+    }, null, 1);
+    const blob = new Blob([payload], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
     a.download = 'tick-practice-history.json'; a.click(); URL.revokeObjectURL(a.href);
   };
@@ -471,11 +581,32 @@ function bind() {
       gesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), span: view.tMax - view.tMin, midT: view.tMin + ((a.x + b.x) / 2) / view.plotW * (view.tMax - view.tMin) };
       return;
     }
-    // order line drag takes priority
+    // order line drag takes priority over drawings
     for (const L of orderLines()) {
       if (L.kind !== 'entry' && Math.abs(view.Y(L.price) - p.y) < 11 && p.x <= view.plotW) {
         gesture = { kind: 'line', line: L, moved: false };
         return;
+      }
+    }
+    // cursor mode: tap near a drawing selects it; drag moves it
+    // (trend endpoints drag individually)
+    if (tool === 'cursor' && p.x <= view.plotW && p.y <= view.plotH) {
+      const { tolPrice, tolTimeMs } = drawingTol();
+      const hit = TickEngine.hitDrawing(drawings, timeAtX(p.x), priceAtY(p.y), tolPrice, tolTimeMs);
+      if (hit) {
+        selectedDrawingId = hit.id; updateDrawHint();
+        let endpoint = 0;
+        if (hit.kind === 'trend') {
+          const d1 = Math.hypot(view.X(hit.t1) - p.x, view.Y(hit.p1) - p.y);
+          const d2 = Math.hypot(view.X(hit.t2) - p.x, view.Y(hit.p2) - p.y);
+          if (Math.min(d1, d2) < 18) endpoint = d1 <= d2 ? 1 : 2;
+        }
+        gesture = {
+          kind: 'drawing', id: hit.id, endpoint, moved: false,
+          startT: timeAtX(p.x), startP: priceAtY(p.y),
+          orig: JSON.parse(JSON.stringify(hit))
+        };
+        draw(); return;
       }
     }
     gesture = { kind: 'pan', startX: p.x, startY: p.y, tMin: view.tMin, tMax: view.tMax, moved: false };
@@ -502,6 +633,16 @@ function bind() {
       else sim.modifyBracket(gesture.line.kind, price);
       refresh(); return;
     }
+    if (gesture.kind === 'drawing') {
+      const d = drawings.find(x => x.id === gesture.id);
+      if (d) {
+        gesture.moved = true;
+        Object.assign(d, JSON.parse(JSON.stringify(gesture.orig)));
+        if (gesture.endpoint) TickEngine.moveTrendEndpoint(d, gesture.endpoint, timeAtX(p.x), priceAtY(p.y));
+        else TickEngine.moveDrawing(d, timeAtX(p.x) - gesture.startT, priceAtY(p.y) - gesture.startP);
+      }
+      draw(); return;
+    }
     if (gesture.kind === 'pan') {
       const dx = p.x - gesture.startX;
       if (Math.abs(dx) > 6 || Math.abs(p.y - gesture.startY) > 6) gesture.moved = true;
@@ -517,8 +658,36 @@ function bind() {
     const p = posOf(e);
     pointers.delete(e.pointerId);
     if (!gesture) return;
+    if (gesture.kind === 'drawing') {
+      if (gesture.moved) { saveDrawings(); updateDrawHint(); }
+      draw();
+    }
     if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) {
-      clickPlace(priceAtY(p.y)); // tap/click without drag = place order
+      if (tool === 'hline') { // tap sets horizontal line, stay in tool
+        const d = TickEngine.makeHLine(priceAtY(p.y));
+        if (d) {
+          drawings.push(d); selectedDrawingId = d.id;
+          saveDrawings(); updateDrawHint();
+          logLine(`畫水平線 @ ${d.p.toFixed(2)}（所有週期顯示）`);
+          draw();
+        }
+      } else if (tool === 'trend') { // two taps = trend line, stay in tool
+        const pt = { tMs: timeAtX(p.x), price: priceAtY(p.y) };
+        if (!pendingTrend) { pendingTrend = pt; updateDrawHint(); draw(); }
+        else {
+          const d = TickEngine.makeTrend(pendingTrend.tMs, pendingTrend.price, pt.tMs, pt.price);
+          pendingTrend = null;
+          if (d) {
+            drawings.push(d); selectedDrawingId = d.id;
+            saveDrawings();
+            logLine(`畫趨勢線 ${d.p1.toFixed(2)} → ${d.p2.toFixed(2)}（所有週期顯示）`);
+          }
+          updateDrawHint(); draw();
+        }
+      } else {
+        selectedDrawingId = null; updateDrawHint();
+        clickPlace(priceAtY(p.y)); // tap/click without drag = place order
+      }
     }
     if (pointers.size === 0) gesture = null;
   };
@@ -532,6 +701,14 @@ function bind() {
     zoomAt(e.deltaY > 0 ? 1.2 : 0.83, centerT);
   }, { passive: false });
   window.addEventListener('resize', draw);
+  window.addEventListener('keydown', e => {
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawing() &&
+        !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) {
+      drawings = drawings.filter(x => x.id !== selectedDrawingId);
+      selectedDrawingId = null; saveDrawings(); updateDrawHint(); draw();
+    }
+    if (e.key === 'Escape') setTool('cursor');
+  });
 }
 
 (async () => {

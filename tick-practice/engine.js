@@ -309,9 +309,113 @@
     return Array.from(map.values()).sort(function (a, b) { return a.t - b.t; });
   }
 
+  /* v5 drawings: stored in DATA coordinates (tMs relative to session
+     start 07:30 London + price), never pixels or timeframe buckets, so a
+     line drawn on H1 renders at the same time/price on M1/M5/M15 and
+     vice versa, across pan/zoom and during replay.
+     hline: {id, kind:'hline', p}
+     trend: {id, kind:'trend', t1, p1, t2, p2} (segment + ray to the right) */
+  var _did = 1;
+  function makeHLine(price) {
+    if (!(price > 0)) return null;
+    return { id: 'd' + (_did++), kind: 'hline', p: price };
+  }
+  function makeTrend(t1, p1, t2, p2) {
+    if (!(p1 > 0) || !(p2 > 0) || !isFinite(t1) || !isFinite(t2)) return null;
+    if (t1 === t2 && p1 === p2) return null;
+    return { id: 'd' + (_did++), kind: 'trend', t1: t1, p1: p1, t2: t2, p2: p2 };
+  }
+  function trendPriceAt(d, tMs) {
+    if (d.kind !== 'trend' || d.t2 === d.t1) return null;
+    return d.p1 + (d.p2 - d.p1) * (tMs - d.t1) / (d.t2 - d.t1);
+  }
+  /* Hit test in data coords. tolPrice/tolTimeMs come from pixel tolerance
+     converted through the current view, so touch targets stay ~constant
+     in pixels at any zoom/timeframe. Returns nearest drawing or null. */
+  function hitDrawing(drawings, tMs, price, tolPrice, tolTimeMs) {
+    var best = null, bestScore = Infinity;
+    for (var i = 0; i < drawings.length; i++) {
+      var d = drawings[i], score = null;
+      if (d.kind === 'hline') {
+        var dp = Math.abs(price - d.p);
+        if (dp <= tolPrice) score = dp / tolPrice;
+      } else if (d.kind === 'trend') {
+        // distance point->segment in tolerance-normalized coords,
+        // segment extended as a ray beyond the second point (rightward
+        // in time direction of p1->p2)
+        var ax = d.t1 / tolTimeMs, ay = d.p1 / tolPrice;
+        var bx = d.t2 / tolTimeMs, by = d.p2 / tolPrice;
+        var px = tMs / tolTimeMs, py = price / tolPrice;
+        var dx = bx - ax, dy = by - ay;
+        var len2 = dx * dx + dy * dy;
+        var u = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+        if (u < 0) u = 0; // ray: clamp only at first endpoint
+        var qx = ax + u * dx, qy = ay + u * dy;
+        var dist = Math.hypot(px - qx, py - qy);
+        if (dist <= 1) score = dist;
+      }
+      if (score != null && score < bestScore) { bestScore = score; best = d; }
+    }
+    return best;
+  }
+  function moveDrawing(d, dtMs, dPrice) {
+    if (d.kind === 'hline') { d.p += dPrice; }
+    else { d.t1 += dtMs; d.t2 += dtMs; d.p1 += dPrice; d.p2 += dPrice; }
+    return d;
+  }
+  function moveTrendEndpoint(d, which, tMs, price) {
+    if (d.kind !== 'trend' || !(price > 0)) return false;
+    if (which === 1) { d.t1 = tMs; d.p1 = price; }
+    else { d.t2 = tMs; d.p2 = price; }
+    return true;
+  }
+  function serializeDrawings(drawings) {
+    return JSON.stringify(drawings.map(function (d) {
+      return d.kind === 'hline'
+        ? { id: d.id, kind: 'hline', p: d.p }
+        : { id: d.id, kind: 'trend', t1: d.t1, p1: d.p1, t2: d.t2, p2: d.p2 };
+    }));
+  }
+  function deserializeDrawings(json) {
+    var arr;
+    try { arr = JSON.parse(json); } catch (e) { return []; }
+    if (!Array.isArray(arr)) return [];
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var d = arr[i];
+      if (!d || typeof d.id !== 'string') continue;
+      if (d.kind === 'hline' && d.p > 0) out.push({ id: d.id, kind: 'hline', p: +d.p });
+      else if (d.kind === 'trend' && d.p1 > 0 && d.p2 > 0 && isFinite(d.t1) && isFinite(d.t2))
+        out.push({ id: d.id, kind: 'trend', t1: +d.t1, p1: +d.p1, t2: +d.t2, p2: +d.p2 });
+      var n = parseInt(String(d.id).slice(1), 10);
+      if (isFinite(n) && n >= _did) _did = n + 1;
+    }
+    return out;
+  }
+  /* View mapping helpers (pure): data <-> pixel for a given view.
+     Timeframe only changes the view span, never the data coords, so
+     viewToData(dataToView(pt)) roundtrips identically at M1/M5/M15/H1. */
+  function dataToView(view, tMs, price) {
+    return {
+      x: (tMs - view.tMin) / (view.tMax - view.tMin) * view.plotW,
+      y: view.plotH - (price - view.pMin) / (view.pMax - view.pMin) * view.plotH
+    };
+  }
+  function viewToData(view, x, y) {
+    return {
+      tMs: view.tMin + x / view.plotW * (view.tMax - view.tMin),
+      price: view.pMin + (view.plotH - y) / view.plotH * (view.pMax - view.pMin)
+    };
+  }
+
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     decodeContext: decodeContext, aggregateCandles: aggregateCandles,
-    bucketStart: bucketStart
+    bucketStart: bucketStart,
+    makeHLine: makeHLine, makeTrend: makeTrend, trendPriceAt: trendPriceAt,
+    hitDrawing: hitDrawing, moveDrawing: moveDrawing,
+    moveTrendEndpoint: moveTrendEndpoint,
+    serializeDrawings: serializeDrawings, deserializeDrawings: deserializeDrawings,
+    dataToView: dataToView, viewToData: viewToData
   };
 });
