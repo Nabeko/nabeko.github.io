@@ -9,13 +9,64 @@
     ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 }
   };
 
+  /* v9 day-risk settings: daily stop / daily profit thresholds, each
+     adjustable and independently cancellable. Amounts are positive US$;
+     invalid amounts fall back to the previous/default value so a bad
+     input can never break the engine or silently disable a side. */
+  var DAY_RISK_DEFAULTS = {
+    dayStopEnabled: true, dayStopUsd: 400,
+    dayProfitEnabled: true, dayProfitUsd: 500
+  };
+  function validDayRiskAmount(v) {
+    var n = typeof v === 'string' ? Number(v.trim()) : Number(v);
+    return isFinite(n) && n > 0 ? Math.min(n, 1000000) : null;
+  }
+  function normalizeDayRiskSettings(input, fallback) {
+    var fb = fallback || DAY_RISK_DEFAULTS;
+    var src = input || {};
+    var stop = validDayRiskAmount(src.dayStopUsd);
+    var profit = validDayRiskAmount(src.dayProfitUsd);
+    return {
+      dayStopEnabled: src.dayStopEnabled != null ? !!src.dayStopEnabled : !!fb.dayStopEnabled,
+      dayStopUsd: stop != null ? stop : fb.dayStopUsd,
+      dayProfitEnabled: src.dayProfitEnabled != null ? !!src.dayProfitEnabled : !!fb.dayProfitEnabled,
+      dayProfitUsd: profit != null ? profit : fb.dayProfitUsd
+    };
+  }
+  function serializeDayRiskSettings(settings) {
+    return JSON.stringify(normalizeDayRiskSettings(settings));
+  }
+  function parseDayRiskSettings(stored) {
+    if (!stored) return normalizeDayRiskSettings(null);
+    try { return normalizeDayRiskSettings(JSON.parse(stored)); }
+    catch (e) { return normalizeDayRiskSettings(null); }
+  }
+  function dayRiskStatusText(settings) {
+    var s = normalizeDayRiskSettings(settings);
+    return (s.dayStopEnabled ? '日停損 −US$' + s.dayStopUsd : '日停損已取消') +
+      '／' + (s.dayProfitEnabled ? '日獲利 +US$' + s.dayProfitUsd : '日獲利已取消');
+  }
+
   function Sim(symbol, opts) {
     opts = opts || {};
     this.symbol = symbol;
     this.spec = SPECS[symbol];
     this.riskBudget = opts.riskBudget != null ? opts.riskBudget : 200;
-    this.dayLossLimit = opts.dayLossLimit != null ? opts.dayLossLimit : -400;
-    this.dayProfitTarget = opts.dayProfitTarget != null ? opts.dayProfitTarget : 500;
+    // v9 settings, with legacy opts still honored (dayLossLimit is the
+    // signed negative threshold, dayProfitTarget the positive one;
+    // null in either legacy field means that side is cancelled).
+    var legacy = {};
+    if (opts.dayLossLimit !== undefined) {
+      legacy.dayStopEnabled = opts.dayLossLimit != null;
+      if (opts.dayLossLimit != null) legacy.dayStopUsd = Math.abs(opts.dayLossLimit);
+    }
+    if (opts.dayProfitTarget !== undefined) {
+      legacy.dayProfitEnabled = opts.dayProfitTarget != null;
+      if (opts.dayProfitTarget != null) legacy.dayProfitUsd = opts.dayProfitTarget;
+    }
+    this.dayRisk = normalizeDayRiskSettings(opts.dayRisk || legacy);
+    this.dayLossLimit = this.dayRisk.dayStopEnabled ? -this.dayRisk.dayStopUsd : null;
+    this.dayProfitTarget = this.dayRisk.dayProfitEnabled ? this.dayRisk.dayProfitUsd : null;
     this.sessionEndMs = opts.sessionEndMs != null ? opts.sessionEndMs : 3.5 * 3600 * 1000;
     this.orders = [];        // working entry orders
     this.position = null;    // {side:+1/-1, qty, entry, sl, tp, initialRiskUsd, entryTimeMs}
@@ -116,18 +167,57 @@
 
   Sim.prototype.dayPnlUsd = function () { return this.realizedUsd + this.unrealizedUsd(); };
 
+  /* Breach reason under current settings, or null. PnL basis is the
+     existing day PnL (realized + unrealized), unchanged from v8 —
+     only the thresholds / enabled flags are configurable in v9.
+     A cancelled side never breaches. */
+  Sim.prototype.dayLockBreach = function () {
+    var pnl = this.dayPnlUsd(), s = this.dayRisk;
+    if (s.dayStopEnabled && pnl <= -s.dayStopUsd)
+      return '日虧損達 US$' + s.dayStopUsd + '，停手';
+    if (s.dayProfitEnabled && pnl >= s.dayProfitUsd)
+      return '日獲利達 US$' + s.dayProfitUsd + '，收工';
+    return null;
+  };
   Sim.prototype.checkDayLock = function (tMs) {
     if (this.locked) return;
-    var pnl = this.dayPnlUsd();
-    var reason = null;
-    if (pnl <= this.dayLossLimit) reason = '日虧損達 US$' + Math.abs(this.dayLossLimit) + '，停手';
-    else if (pnl >= this.dayProfitTarget) reason = '日獲利達 US$' + this.dayProfitTarget + '，收工';
+    var reason = this.dayLockBreach();
     if (reason) {
       if (this.position) this.flatten('日鎖定平倉');
       this.orders = [];
       this.locked = true; this.lockReason = reason;
       this.log(tMs, '🔒 ' + reason);
     }
+  };
+  /* v9: apply new day-risk settings mid-session and recompute the lock
+     immediately. Disabling the breached side, or moving its threshold
+     beyond current PnL, unlocks so trading can resume; tightening a
+     threshold past current PnL engages the lock (flatten + cancel,
+     same as a tick-triggered lock). Returns the resulting state. */
+  Sim.prototype.setDayRiskSettings = function (settings, tMs) {
+    var wasLocked = this.locked;
+    this.dayRisk = normalizeDayRiskSettings(settings, this.dayRisk);
+    this.dayLossLimit = this.dayRisk.dayStopEnabled ? -this.dayRisk.dayStopUsd : null;
+    this.dayProfitTarget = this.dayRisk.dayProfitEnabled ? this.dayRisk.dayProfitUsd : null;
+    var t = tMs != null ? tMs : this.lastTimeMs;
+    var reason = this.ended ? null : this.dayLockBreach();
+    if (reason) {
+      if (!wasLocked) {
+        if (this.position) this.flatten('日鎖定平倉');
+        this.orders = [];
+        this.locked = true; this.lockReason = reason;
+        this.log(t, '🔒 ' + reason + '（日風控設定變更後觸發）');
+      } else {
+        this.lockReason = reason;
+      }
+    } else if (wasLocked && !this.ended) {
+      this.locked = false; this.lockReason = '';
+      this.log(t, '🔓 日風控設定變更：已解除日鎖定，可繼續交易（' +
+        dayRiskStatusText(this.dayRisk) + '）');
+    }
+    return { settings: this.dayRisk, locked: this.locked,
+             lockReason: this.lockReason, unlocked: wasLocked && !this.locked,
+             newlyLocked: !wasLocked && this.locked };
   };
 
   /* Process one tick. tMs = ms from session start (07:30 London). */
@@ -536,6 +626,12 @@
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
+    DAY_RISK_DEFAULTS: DAY_RISK_DEFAULTS,
+    normalizeDayRiskSettings: normalizeDayRiskSettings,
+    serializeDayRiskSettings: serializeDayRiskSettings,
+    parseDayRiskSettings: parseDayRiskSettings,
+    dayRiskStatusText: dayRiskStatusText,
+    validDayRiskAmount: validDayRiskAmount,
     decodeContext: decodeContext, aggregateCandles: aggregateCandles,
     bucketStart: bucketStart,
     makeHLine: makeHLine, makeTrend: makeTrend, trendPriceAt: trendPriceAt,

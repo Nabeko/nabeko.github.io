@@ -67,6 +67,14 @@ td:first-child,th:first-child{text-align:left}
 #vpInfo{font-size:12.5px;color:#f0883e}
 #vpNote{font-size:11.5px;color:var(--muted);margin:0 0 6px;line-height:1.5}
 #lockBanner{display:none;background:#5b1a1a;border:1px solid var(--red);border-radius:8px;padding:8px;margin:6px 0;font-weight:700}
+.dayRiskRow{display:flex;gap:6px;align-items:flex-end;flex-wrap:wrap;margin:6px 0}
+.dayRiskRow button{min-height:40px;padding:6px 14px;border-radius:999px;font-size:14px}
+.dayRiskRow button.active{background:#5b1a1a;border-color:var(--red);color:#ffb4ae;font-weight:700}
+#chipDayProfit.active{background:#14532d;border-color:var(--green);color:#7ee787}
+.dayRiskRow input{width:100px;min-height:40px}
+.dayRiskRow input:disabled{opacity:.45}
+#dayRiskStatus{font-weight:700;color:var(--text)}
+#dayRiskHint{color:var(--amber)}
 </style>
 </head>
 <body>
@@ -167,13 +175,19 @@ td:first-child,th:first-child{text-align:left}
     <p class="note">圖表上方「買入／賣出」＝立即市價進場並自動掛停損停利；「全部出場」＝平倉＋取消掛單。掛觸價/限價單：選好點圖掛單模式（買/賣），直接點圖表價格位置即可，單型自動判斷（買：現價下=限價、上=觸價；賣：現價上=限價、下=觸價）。</p>
     <div class="note" id="orderInfo">無掛單</div>
 
-    <h3>日風控（FTMO Growth 50K 脈絡）</h3>
-    <div class="row">
-      <label>日獲利停手 US$
-        <select id="profitTarget"><option value="500">+500</option><option value="300">+300（早期）</option></select>
-      </label>
+    <h3>日風控（可調整／可取消）</h3>
+    <div class="dayRiskRow">
+      <button id="chipDayStop" aria-pressed="true">日停損：啟用</button>
+      <label>日停損 US$<input id="dayStopUsd" type="number" step="10" min="1" value="400" inputmode="decimal"></label>
     </div>
-    <p class="note">日虧損 −US$400 或日獲利達目標即鎖定停手。FTMO Growth 50K：目標 +US$3,000、最大回撤 US$2,000、一致性 40%（僅資訊提示，本頁只強制日鎖定）。</p>
+    <div class="dayRiskRow">
+      <button id="chipDayProfit" aria-pressed="true">日獲利：啟用</button>
+      <label>日獲利 US$<input id="dayProfitUsd" type="number" step="10" min="1" value="500" inputmode="decimal"></label>
+      <button id="btnProfit300">+300 早期</button>
+    </div>
+    <p class="note" id="dayRiskStatus">日停損 −US$400／日獲利 +US$500</p>
+    <p class="note" id="dayRiskHint">改金額或按啟用／已取消即時生效並記住：鎖定中取消該邊、或把門檻放寬到目前損益之外，會解除鎖定可繼續交易；把門檻收緊到目前損益之內，會立即鎖定停手（平倉＋取消掛單）。</p>
+    <p class="note">FTMO Growth 50K：目標 +US$3,000、最大回撤 US$2,000、一致性 40%（僅資訊提示；日停損／日獲利預設 −400／+500，可依你的紀律調整或取消）。</p>
 
     <h3>成交假設</h3>
     <p class="note">限價單：tick 觸及或穿過掛單價時以掛單價成交。觸價／市價／停損：以觸發 tick 價加滑價成交（MNQ 1 點、MES 0.25 點）。停利以停利價成交。無 DOM、無排隊位置、無額外點差；資料為 CFD bid tick，與 CME 期貨有基差，練習結果不代表實盤。</p>
@@ -187,7 +201,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="engine.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

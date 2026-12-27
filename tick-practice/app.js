@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v8 (prior-day POC/VAH/VAL indicator lines:
+/* Tick replay practice app v9 (day stop / day profit adjustable and
+   independently cancellable, persisted, mid-session changes recompute
+   the lock immediately; v8 prior-day POC/VAH/VAL indicator lines:
    prior US regular session 09:30-16:00 ET, Dukascopy CFD tick volume,
    bin NQ 5pt/ES 1pt, display-only — never grabbable, never in auto-scale;
    v7 drawing tools, lines in data coordinates;
@@ -11,7 +13,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '8';
+const VERSION = '9';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -33,6 +35,49 @@ const DRAW_KEY = 'tickPracticeDrawingsV1';
 const POC_KEY = 'tickPracticeShowPoc', VA_KEY = 'tickPracticeShowVa';
 let showPoc = TickEngine.parseBoolPref(localStorage.getItem(POC_KEY), true);
 let showVa = TickEngine.parseBoolPref(localStorage.getItem(VA_KEY), false);
+/* v9 day-risk settings: persisted, applied to the live sim immediately */
+const DAY_RISK_KEY = 'tickPracticeDayRiskV1';
+let dayRisk = TickEngine.parseDayRiskSettings(localStorage.getItem(DAY_RISK_KEY));
+function updateDayRiskUI() {
+  const stopBtn = $('chipDayStop'), profitBtn = $('chipDayProfit');
+  if (!stopBtn || !profitBtn) return;
+  stopBtn.textContent = dayRisk.dayStopEnabled ? '日停損：啟用' : '日停損：已取消';
+  profitBtn.textContent = dayRisk.dayProfitEnabled ? '日獲利：啟用' : '日獲利：已取消';
+  stopBtn.classList.toggle('active', dayRisk.dayStopEnabled);
+  profitBtn.classList.toggle('active', dayRisk.dayProfitEnabled);
+  stopBtn.setAttribute('aria-pressed', String(dayRisk.dayStopEnabled));
+  profitBtn.setAttribute('aria-pressed', String(dayRisk.dayProfitEnabled));
+  if (document.activeElement !== $('dayStopUsd')) $('dayStopUsd').value = dayRisk.dayStopUsd;
+  if (document.activeElement !== $('dayProfitUsd')) $('dayProfitUsd').value = dayRisk.dayProfitUsd;
+  $('dayStopUsd').disabled = !dayRisk.dayStopEnabled;
+  $('dayProfitUsd').disabled = !dayRisk.dayProfitEnabled;
+  $('dayRiskStatus').textContent = TickEngine.dayRiskStatusText(dayRisk) +
+    (sim && sim.locked ? ' · 🔒 已鎖定停手' : '');
+}
+function syncLockBanner() {
+  const b = $('lockBanner');
+  if (sim && sim.locked) {
+    b.style.display = 'block';
+    b.textContent = '🔒 ' + sim.lockReason +
+      '（可在右側「日風控」取消該邊或放寬門檻解除鎖定，或重跑／開新場）';
+  } else b.style.display = 'none';
+}
+function applyDayRisk(next, note) {
+  dayRisk = TickEngine.normalizeDayRiskSettings(next, dayRisk);
+  localStorage.setItem(DAY_RISK_KEY, TickEngine.serializeDayRiskSettings(dayRisk));
+  if (sim) {
+    const before = sim.events.length;
+    const r = sim.setDayRiskSettings(dayRisk, simNowMs);
+    for (let i = before; i < sim.events.length; i++)
+      logLine(`[${fmtClock(sim.events[i].tMs)}] ${sim.events[i].text}`);
+    if (r.unlocked) logLine('日風控已變更，鎖定解除，可繼續交易：' + TickEngine.dayRiskStatusText(dayRisk));
+    else if (r.newlyLocked) logLine('日風控已變更並觸發鎖定：' + TickEngine.dayRiskStatusText(dayRisk));
+    else if (note) logLine(note + '：' + TickEngine.dayRiskStatusText(dayRisk));
+    syncLockBanner();
+  }
+  updateDayRiskUI();
+  if (sim) refresh();
+}
 function updateVpChips() {
   $('chipPoc').classList.toggle('active', showPoc);
   $('chipVa').classList.toggle('active', showVa);
@@ -118,11 +163,12 @@ async function newSession(meta) {
 function resetSim() {
   sim = new TickEngine.Sim(session.symbol, {
     riskBudget: +$('riskBudget').value || 200,
-    dayProfitTarget: +$('profitTarget').value || 500,
+    dayRisk,
     sessionEndMs: DURATION_MS
   });
   cursor = 0; simNowMs = 0; playing = false; $('btnPlay').textContent = '▶ 播放';
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
+  updateDayRiskUI();
   if (ticks.length) { sim.lastPrice = ticks[0][1]; sim.lastTimeMs = 0; }
   follow = true; $('btnFollow').classList.add('active');
   view.tMax = 15 * 60e3; view.tMin = view.tMax - TickEngine.defaultSpanMs(tfMin);
@@ -147,10 +193,7 @@ function advanceTo(targetMs) {
   }
   for (let i = before; i < sim.events.length; i++)
     logLine(`[${fmtClock(sim.events[i].tMs)}] ${sim.events[i].text}`);
-  if (sim.locked) {
-    const b = $('lockBanner'); b.style.display = 'block';
-    b.textContent = '🔒 ' + sim.lockReason + '（本場停手，可重跑或開新場）';
-  }
+  syncLockBanner();
   refresh();
 }
 function frame(ts) {
@@ -451,6 +494,7 @@ function refresh() {
     $('btnFlatAll').disabled = !bs.canFlatten;
     $('orderHint').textContent = bs.hint;
   }
+  updateDayRiskUI();
 }
 function updateQtyInfo() {
   if (!session) return;
@@ -475,6 +519,7 @@ function finishSession() {
     reveal: revealed ? atob(session.reveal) : null,
     trades: sim.trades, realizedUsd: sim.realizedUsd, totalR,
     drawings: JSON.parse(TickEngine.serializeDrawings(drawings)),
+    dayRiskSettings: { ...dayRisk },
     locked: sim.locked, lockReason: sim.lockReason
   });
   localStorage.setItem(HIST_KEY, JSON.stringify(hist));
@@ -595,7 +640,29 @@ function bind() {
     updateQtyInfo();
   };
   $('riskBudget').oninput = updateQtyInfo;
-  $('profitTarget').onchange = () => { if (sim) sim.dayProfitTarget = +$('profitTarget').value; };
+  // v9 day-risk controls: toggles + amounts apply immediately, persist,
+  // and recompute the lock on the live sim (unlock / tighten-lock).
+  updateDayRiskUI();
+  $('chipDayStop').onclick = () =>
+    applyDayRisk({ ...dayRisk, dayStopEnabled: !dayRisk.dayStopEnabled }, '日風控設定已更新');
+  $('chipDayProfit').onclick = () =>
+    applyDayRisk({ ...dayRisk, dayProfitEnabled: !dayRisk.dayProfitEnabled }, '日風控設定已更新');
+  const dayRiskAmount = (inputId, field, label) => {
+    const el = $(inputId);
+    const v = TickEngine.validDayRiskAmount(el.value);
+    if (v == null) {
+      el.value = dayRisk[field];
+      $('dayRiskHint').textContent = `${label}金額需大於 0，已回復 US$${dayRisk[field]}（設定未變更）。`;
+      updateDayRiskUI();
+      return;
+    }
+    $('dayRiskHint').textContent = '改金額或按啟用／已取消即時生效並記住：鎖定中取消該邊、或把門檻放寬到目前損益之外，會解除鎖定可繼續交易；把門檻收緊到目前損益之內，會立即鎖定停手（平倉＋取消掛單）。';
+    applyDayRisk({ ...dayRisk, [field]: v }, '日風控設定已更新');
+  };
+  $('dayStopUsd').onchange = () => dayRiskAmount('dayStopUsd', 'dayStopUsd', '日停損');
+  $('dayProfitUsd').onchange = () => dayRiskAmount('dayProfitUsd', 'dayProfitUsd', '日獲利');
+  $('btnProfit300').onclick = () =>
+    applyDayRisk({ ...dayRisk, dayProfitEnabled: true, dayProfitUsd: 300 }, '日獲利已設為 +US$300（早期）');
   const drainEvents = before => {
     for (let i = before; i < sim.events.length; i++)
       logLine(`[${fmtClock(sim.events[i].tMs)}] ${sim.events[i].text}`);
@@ -626,7 +693,8 @@ function bind() {
   $('btnExport').onclick = () => {
     const payload = JSON.stringify({
       history: loadHist(),
-      drawingsBySession: loadAllDrawings()
+      drawingsBySession: loadAllDrawings(),
+      dayRiskSettings: { ...dayRisk }
     }, null, 1);
     const blob = new Blob([payload], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
