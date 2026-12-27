@@ -1,5 +1,5 @@
 'use strict';
-/* Tick replay practice app v10 (H1 trend-state badge: last completed
+/* Tick replay practice app v12 (v11 SuperTrend+Squeeze, v12 SMC simplified: internal-5 BOS/CHoCH/OB/FVG, all blind-safe confirmed-only events, toggles default off persisted, indicators follow chart timeframe; v10 (H1 trend-state badge: last completed
    H1 EMA20/50 regime up/range/down, updates only at H1 completions,
    toggle persisted; v9 day stop / day profit adjustable and
    independently cancellable, persisted, mid-session changes recompute
@@ -15,7 +15,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '10';
+const VERSION = '12';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -40,6 +40,44 @@ let showVa = TickEngine.parseBoolPref(localStorage.getItem(VA_KEY), false);
 /* v10 H1 trend-state badge toggle: default on, persisted */
 const H1_TREND_KEY = 'tickPracticeShowH1Trend';
 let showH1Trend = TickEngine.parseBoolPref(localStorage.getItem(H1_TREND_KEY), true);
+/* v11/v12 indicator toggles: default off, persisted, follow chart TF */
+const ST_KEY='tickPracticeShowSuperTrend', SQ_KEY='tickPracticeShowSqueeze', SMC_KEY='tickPracticeShowSmc';
+let showST = TickEngine.parseBoolPref(localStorage.getItem(ST_KEY), false);
+let showSQ = TickEngine.parseBoolPref(localStorage.getItem(SQ_KEY), false);
+let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
+let indCache = { key:'', st:null, sq:null, smc:null };
+function indicators(cs) {
+  const stepMs = tfMin*60000;
+  const key = [tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC].join(':');
+  if (indCache.key !== key) {
+    indCache = { key,
+      st: showST ? TickEngine.superTrend(cs, stepMs, simNowMs) : null,
+      sq: showSQ ? TickEngine.squeeze(cs, stepMs, simNowMs) : null,
+      smc: showSMC ? TickEngine.smc(cs, stepMs, simNowMs) : null };
+  }
+  return indCache;
+}
+function tfLabel(){ return tfMin>=60?'H1':'M'+tfMin; }
+function updateIndUI(cs) {
+  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC]]) {
+    const el=$(id); if(el) el.classList.toggle('active',on);
+  }
+  const el=$('indInfo'); if(!el) return;
+  if(!showST && !showSQ && !showSMC){ el.textContent=''; return; }
+  const ind = indicators(cs || allCandles()), parts=[tfLabel()];
+  if(ind.st){ const c=ind.st.confirmed;
+    parts.push(c?`SuperTrend ${c.dir>0?'多頭':'空頭'}・線 ${c.value.toFixed(2)}・距現價 ${Math.abs((sim?sim.lastPrice:c.value)-c.value).toFixed(2)}pt`:'SuperTrend 暖機中'); }
+  if(ind.sq){ const c=ind.sq.confirmed;
+    parts.push(c?(ind.sq.released?'Squeeze 剛釋放':c.squeezeOn?'Squeeze 壓縮中':'Squeeze 未壓縮')+`・動能${c.mom==null?'暖機中':(c.mom>=0?'向上':'向下')}`:'Squeeze 暖機中'); }
+  if(ind.smc){ const m=ind.smc;
+    const live=m.zones.filter(z=>z.invalidT==null);
+    const near=live.length&&sim&&sim.lastPrice!=null?live.reduce((a,z)=>{
+      const d=sim.lastPrice>z.top?sim.lastPrice-z.top:sim.lastPrice<z.bottom?z.bottom-sim.lastPrice:0;
+      return !a||d<a.d?{z,d}:a;},null):null;
+    parts.push(`SMC 結構${m.trend>0?'多頭':m.trend<0?'空頭':'未定'}`+
+      (near?`・最近${near.z.dir>0?'多':'空'}${near.z.kind} ${near.z.bottom.toFixed(2)}–${near.z.top.toFixed(2)}（距 ${near.d.toFixed(2)}pt${near.d===0?'，價格在區內':''}）`:'・無有效區')); }
+  el.textContent = parts.join('｜');
+}
 function updateH1TrendBadge() {
   const chip = $('chipH1Trend'), badge = $('h1TrendBadge');
   if (!chip || !badge) return;
@@ -275,8 +313,11 @@ function draw() {
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = W * dpr; cv.height = H * dpr; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
-  const axisW = 68, plotW = W - axisW, plotH = H - 24;
+  const axisW = 68, plotW = W - axisW;
   const cs = allCandles();
+  const ind = (showST||showSQ||showSMC) ? indicators(cs) : null;
+  const subH = showSQ ? Math.round((H-24)*0.22) : 0;
+  const plotH = H - 24 - subH;
   const stepMs = tfMin * 60000;
   const lines = orderLines();
   // v6: price auto-scale from visible candles + order/last prices ONLY.
@@ -339,6 +380,82 @@ function draw() {
     ctx.fillRect(x - cw / 2, y1, cw, Math.max(1, y2 - y1));
   }
   ctx.globalAlpha = 1;
+  // v12 SMC zones/events (confirmed only; zones extend right from
+  // confirmation time, invalidated stay visible faded, never deleted)
+  if (ind && ind.smc) {
+    const zones = ind.smc.zones.slice(-14);
+    for (const z of zones) {
+      const x1 = X(z.confirmT); if (x1 > plotW) continue;
+      const yT = Y(z.top), yB = Y(z.bottom);
+      if (yB < 0 || yT > plotH) continue;
+      const dead = z.invalidT != null, touched = z.touchedT != null;
+      ctx.globalAlpha = dead ? 0.10 : touched ? 0.16 : 0.28;
+      ctx.fillStyle = z.dir > 0 ? '#3fb950' : '#f85149';
+      ctx.fillRect(Math.max(0,x1), Math.max(0,yT), plotW-Math.max(0,x1), Math.min(plotH,yB)-Math.max(0,yT));
+      ctx.globalAlpha = dead ? 0.45 : 0.9;
+      ctx.strokeStyle = z.kind==='OB' ? (z.dir>0?'#3fb950':'#f85149') : (z.dir>0?'#79c0ff':'#d2a8ff');
+      ctx.setLineDash(z.kind==='OB' ? [] : [4,3]);
+      ctx.strokeRect(Math.max(0,x1), Math.max(0,yT), plotW-Math.max(0,x1), Math.min(plotH,yB)-Math.max(0,yT));
+      ctx.setLineDash([]);
+      if (x1 >= 0 && x1 < plotW-70 && yT > 12 && yT < plotH) {
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fillText(`${z.dir>0?'多':'空'}${z.kind}${dead?' 失效':touched?' 已觸及':''}`, x1+3, yT-3);
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.font = 'bold 11px sans-serif';
+    for (const ev of ind.smc.events.slice(-20)) {
+      const x = X(ev.t+stepMs/2), y = Y(ev.price);
+      if (x < 0 || x > plotW || y < 14 || y > plotH) continue;
+      ctx.fillStyle = ev.dir > 0 ? '#3fb950' : '#f85149';
+      ctx.fillText(ev.kind, x-12, ev.dir>0 ? y-8 : y+16);
+    }
+    ctx.font = '11px sans-serif';
+  }
+  // v11 SuperTrend line: solid = confirmed bars, dashed tail = forming bar
+  if (ind && ind.st) {
+    const pts = ind.st.points;
+    for (let i=1;i<pts.length;i++){
+      if(!pts[i]||!pts[i-1]) continue;
+      const x1=X(pts[i-1].t+stepMs/2), x2=X(pts[i].t+stepMs/2);
+      if(x2<0||x1>plotW) continue;
+      const formingSeg = i >= ind.st.completed;
+      ctx.strokeStyle = pts[i].dir>0 ? '#3fb950' : '#f85149';
+      ctx.lineWidth = 2; ctx.setLineDash(formingSeg?[4,4]:[]);
+      ctx.beginPath(); ctx.moveTo(x1,Y(pts[i-1].value)); ctx.lineTo(x2,Y(pts[i].value)); ctx.stroke();
+    }
+    ctx.setLineDash([]); ctx.lineWidth=1;
+    const c = ind.st.confirmed;
+    if (c) { const y=Y(c.value);
+      if(y>=0&&y<=plotH){ ctx.fillStyle=c.dir>0?'#14532d':'#5b1a1a';
+        ctx.fillRect(plotW+1,y-9,axisW-2,18); ctx.fillStyle=c.dir>0?'#7ee787':'#ffb4ae';
+        ctx.fillText('ST '+c.value.toFixed(2),plotW+4,y+4); } }
+  }
+  // v11 Squeeze subpanel: momentum bars + squeeze dots (amber=on)
+  if (ind && ind.sq && subH > 30) {
+    const y0 = plotH+4, hh = subH-8, midY = y0+hh/2;
+    ctx.strokeStyle='#30363d'; ctx.strokeRect(0,y0,plotW,hh);
+    ctx.fillStyle='#8b949e'; ctx.fillText('Squeeze',4,y0+12);
+    let maxMom=0;
+    for(const q of ind.sq.points){ if(q&&q.mom!=null&&q.t>=view.tMin&&q.t<=view.tMax) maxMom=Math.max(maxMom,Math.abs(q.mom)); }
+    if(maxMom>0){
+      const bw=Math.max(1.5, stepMs/(view.tMax-view.tMin)*plotW*0.7);
+      ctx.strokeStyle='#484f58'; ctx.beginPath(); ctx.moveTo(0,midY); ctx.lineTo(plotW,midY); ctx.stroke();
+      let prevMom=null;
+      for(let i=0;i<ind.sq.points.length;i++){
+        const q=ind.sq.points[i]; if(!q||q.mom==null) continue;
+        const x=X(q.t+stepMs/2); if(x<-bw||x>plotW+bw){prevMom=q.mom;continue;}
+        const up=q.mom>=0, rising=prevMom==null||q.mom>=prevMom;
+        ctx.fillStyle=up?(rising?'#3fb950':'#2ea043'):(rising?'#f85149':'#b62324');
+        ctx.globalAlpha=i>=ind.sq.completed?0.45:1;
+        const bh=Math.abs(q.mom)/maxMom*(hh/2-4);
+        ctx.fillRect(x-bw/2, up?midY-bh:midY, bw, Math.max(1,bh));
+        ctx.fillStyle=q.squeezeOn?'#d29922':'#484f58';
+        ctx.beginPath(); ctx.arc(x,midY,2.2,0,7); ctx.fill();
+        ctx.globalAlpha=1; prevMom=q.mom;
+      }
+    }
+  }
   // v8 prior-day POC/VAH/VAL indicator lines: fixed price, all TFs,
   // display-only (not in pickGrabTarget, not in price auto-scale);
   // clipped off-screen with clamped ▲▼ axis tag like drawings
@@ -513,6 +630,7 @@ function refresh() {
   }
   updateDayRiskUI();
   updateH1TrendBadge();
+  updateIndUI();
 }
 function updateQtyInfo() {
   if (!session) return;
@@ -597,7 +715,7 @@ function bind() {
     // PnL/drawings untouched.
     const nv = TickEngine.tfSwitchView(view, tfMin);
     view.tMin = nv.tMin; view.tMax = nv.tMax;
-    draw();
+    updateIndUI(); draw();
   });
   const setTool = t => {
     tool = t; pendingTrend = null;
@@ -628,6 +746,11 @@ function bind() {
   $('chipVa').onclick = () => { showVa = !showVa; localStorage.setItem(VA_KEY, showVa ? '1' : '0'); updateVpChips(); draw(); };
   $('chipH1Trend').onclick = () => { showH1Trend = !showH1Trend; localStorage.setItem(H1_TREND_KEY, showH1Trend ? '1' : '0'); updateH1TrendBadge(); };
   updateH1TrendBadge();
+  const indChip=(id,get,set,key)=>{ $(id).onclick=()=>{ set(!get()); localStorage.setItem(key,get()?'1':'0'); indCache.key=''; updateIndUI(); draw(); }; };
+  indChip('chipST',()=>showST,v=>showST=v,ST_KEY);
+  indChip('chipSQ',()=>showSQ,v=>showSQ=v,SQ_KEY);
+  indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
+  updateIndUI();
   const zoomCenter = () => Math.max(view.tMin, Math.min(view.tMax, simNowMs));
   $('btnZoomIn').onclick = () => zoomAt(0.6, zoomCenter());
   $('btnZoomOut').onclick = () => zoomAt(1.7, zoomCenter());

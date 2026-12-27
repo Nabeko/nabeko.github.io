@@ -652,6 +652,186 @@
     return stored === '1' || stored === 'true';
   }
 
+  /* v11/v12 indicators (SuperTrend, Squeeze, SMC simplified).
+     Blind-safe contract: functions receive ONLY candles visible at the
+     replay cursor (context + ticks consumed so far). A candle is
+     "completed" when t+stepMs <= nowMs; the last candle may be forming.
+     Confirmed events (SuperTrend flip, BOS/CHoCH, OB/FVG creation and
+     invalidation) use completed candles only. Zones are stamped with
+     confirmT = confirmation candle start and rendered from there, never
+     back-drawn to their origin candle. Truncating future candles must
+     not change any confirmed output at or before the truncation point. */
+  function completedCount(candles, stepMs, nowMs) {
+    var n = 0;
+    while (n < candles.length && candles[n].t + stepMs <= nowMs) n++;
+    return n;
+  }
+  function atrSeries(candles, period) {
+    var out = new Array(candles.length).fill(null), trs = [];
+    for (var i = 0; i < candles.length; i++) {
+      var c = candles[i], pc = i ? candles[i - 1].c : c.c;
+      trs.push(Math.max(c.h - c.l, Math.abs(c.h - pc), Math.abs(c.l - pc)));
+      if (i === period - 1) {
+        var s = 0; for (var j = 0; j < period; j++) s += trs[j];
+        out[i] = s / period;
+      } else if (i >= period) out[i] = (out[i - 1] * (period - 1) + trs[i]) / period;
+    }
+    return out;
+  }
+  /* SuperTrend(10,3): dir +1 line below price (uptrend), -1 above.
+     Standard ratcheting bands; flip only on close through the line. */
+  function superTrend(candles, stepMs, nowMs, period, mult) {
+    period = period || 10; mult = mult || 3;
+    var atr = atrSeries(candles, period), pts = [];
+    var dir = 1, upper = null, lower = null, prevClose = null;
+    for (var i = 0; i < candles.length; i++) {
+      var c = candles[i];
+      if (atr[i] == null) { pts.push(null); prevClose = c.c; continue; }
+      var mid = (c.h + c.l) / 2;
+      var bu = mid + mult * atr[i], bl = mid - mult * atr[i];
+      if (upper == null) { upper = bu; lower = bl; dir = c.c >= mid ? 1 : -1; }
+      else {
+        upper = (bu < upper || prevClose > upper) ? bu : upper;
+        lower = (bl > lower || prevClose < lower) ? bl : lower;
+        if (dir === 1 && c.c < lower) dir = -1;
+        else if (dir === -1 && c.c > upper) dir = 1;
+      }
+      pts.push({ t: c.t, value: dir === 1 ? lower : upper, dir: dir });
+      prevClose = c.c;
+    }
+    var done = completedCount(candles, stepMs, nowMs);
+    var confirmed = null, flips = [];
+    for (var k = 0; k < done; k++) {
+      if (!pts[k]) continue;
+      if (confirmed && pts[k].dir !== confirmed.dir)
+        flips.push({ t: pts[k].t, dir: pts[k].dir, value: pts[k].value });
+      confirmed = pts[k];
+    }
+    var forming = (done < candles.length && pts[done]) ? pts[done] : null;
+    return { points: pts, confirmed: confirmed, forming: forming, flips: flips,
+             completed: done };
+  }
+  function smaAt(vals, i, n) {
+    if (i < n - 1) return null;
+    var s = 0; for (var j = i - n + 1; j <= i; j++) s += vals[j];
+    return s / n;
+  }
+  /* Squeeze Momentum (LazyBear definition, parameter bug fixed):
+     BB(20,2sd population) inside KC(EMA20 +/- 1.5*SMA(TR,20)) = squeeze on.
+     Momentum = linreg(close - avg(avg(HH20,LL20), SMA20), 20). */
+  function squeeze(candles, stepMs, nowMs) {
+    var n = 20, closes = candles.map(function (c) { return c.c; });
+    var ema = null, k = 2 / (n + 1), emas = [], trs = [], pts = [];
+    for (var i = 0; i < candles.length; i++) {
+      var c = candles[i], pc = i ? candles[i - 1].c : c.c;
+      trs.push(Math.max(c.h - c.l, Math.abs(c.h - pc), Math.abs(c.l - pc)));
+      ema = ema == null ? c.c : c.c * k + ema * (1 - k);
+      emas.push(ema);
+    }
+    var dev = [];
+    for (var i2 = 0; i2 < candles.length; i2++) {
+      if (i2 < n - 1) { dev.push(null); pts.push(null); continue; }
+      var sma = smaAt(closes, i2, n), hh = -Infinity, ll = Infinity, varSum = 0;
+      for (var j = i2 - n + 1; j <= i2; j++) {
+        hh = Math.max(hh, candles[j].h); ll = Math.min(ll, candles[j].l);
+        varSum += (closes[j] - sma) * (closes[j] - sma);
+      }
+      var sd = Math.sqrt(varSum / n), rangeMa = smaAt(trs, i2, n);
+      var bbU = sma + 2 * sd, bbL = sma - 2 * sd;
+      var kcU = emas[i2] + 1.5 * rangeMa, kcL = emas[i2] - 1.5 * rangeMa;
+      dev.push(candles[i2].c - (((hh + ll) / 2 + sma) / 2));
+      pts.push({ t: candles[i2].t, squeezeOn: bbU < kcU && bbL > kcL, mom: null });
+    }
+    for (var i3 = 0; i3 < candles.length; i3++) {
+      if (!pts[i3] || i3 < 2 * n - 2) continue;
+      // linear regression endpoint over last n deviation values
+      var sx = 0, sy = 0, sxx = 0, sxy = 0;
+      for (var m = 0; m < n; m++) {
+        var y = dev[i3 - n + 1 + m];
+        sx += m; sy += y; sxx += m * m; sxy += m * y;
+      }
+      var slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+      var intercept = (sy - slope * sx) / n;
+      pts[i3].mom = intercept + slope * (n - 1);
+    }
+    var done = completedCount(candles, stepMs, nowMs);
+    var confirmed = null, prev = null;
+    for (var q = 0; q < done; q++) if (pts[q]) { prev = confirmed; confirmed = pts[q]; }
+    return { points: pts, confirmed: confirmed, prev: prev, completed: done,
+             released: !!(confirmed && prev && prev.squeezeOn && !confirmed.squeezeOn) };
+  }
+  /* SMC simplified, internal structure pivot length 5.
+     Swing at bar i confirmed only when bar i+5 completes.
+     BOS = break with trend, CHoCH = break against trend (first break = BOS).
+     OB = last opposite candle within 10 bars before the breaking candle,
+     zone = its high-low, created at break confirmation.
+     FVG = 3-candle gap, created at third candle completion.
+     Zones keep history: touched (mitigated) and invalidated states are
+     recorded, never deleted. */
+  function smc(candles, stepMs, nowMs, pivot) {
+    pivot = pivot || 5;
+    var done = completedCount(candles, stepMs, nowMs);
+    var events = [], zones = [], trend = 0;
+    var swingHigh = null, swingLow = null; // {price, idx, broken}
+    function updateZones(c, idx) {
+      zones.forEach(function (z) {
+        if (z.invalidT != null || idx <= z.confirmIdx) return;
+        if (z.dir > 0) {
+          if (c.c < z.bottom) z.invalidT = c.t;
+          else if (c.l <= z.top && z.touchedT == null) z.touchedT = c.t;
+        } else {
+          if (c.c > z.top) z.invalidT = c.t;
+          else if (c.h >= z.bottom && z.touchedT == null) z.touchedT = c.t;
+        }
+      });
+    }
+    for (var i = 0; i < done; i++) {
+      var c = candles[i];
+      updateZones(c, i);
+      // confirm swing centred at i-pivot now that bar i is complete
+      var sIdx = i - pivot;
+      if (sIdx >= pivot) {
+        var isH = true, isL = true;
+        for (var j = sIdx - pivot; j <= sIdx + pivot; j++) {
+          if (j === sIdx) continue;
+          if (candles[j].h >= candles[sIdx].h) isH = false;
+          if (candles[j].l <= candles[sIdx].l) isL = false;
+        }
+        if (isH) swingHigh = { price: candles[sIdx].h, idx: sIdx, broken: false };
+        if (isL) swingLow = { price: candles[sIdx].l, idx: sIdx, broken: false };
+      }
+      // FVG confirmed at this (third) candle
+      if (i >= 2) {
+        var a = candles[i - 2];
+        if (c.l > a.h) zones.push({ kind: 'FVG', dir: 1, top: c.l, bottom: a.h,
+          confirmT: c.t, confirmIdx: i, touchedT: null, invalidT: null });
+        else if (c.h < a.l) zones.push({ kind: 'FVG', dir: -1, top: a.l, bottom: c.h,
+          confirmT: c.t, confirmIdx: i, touchedT: null, invalidT: null });
+      }
+      // structure break on completed close
+      var brk = 0;
+      if (swingHigh && !swingHigh.broken && c.c > swingHigh.price) brk = 1;
+      else if (swingLow && !swingLow.broken && c.c < swingLow.price) brk = -1;
+      if (brk) {
+        var kind = (trend === 0 || trend === brk) ? 'BOS' : 'CHoCH';
+        events.push({ kind: kind, dir: brk, t: c.t, price: brk > 0 ? swingHigh.price : swingLow.price });
+        if (brk > 0) swingHigh.broken = true; else swingLow.broken = true;
+        trend = brk;
+        // order block: last opposite candle before breaking candle
+        for (var b = i - 1; b >= Math.max(0, i - 10); b--) {
+          var oc = candles[b];
+          if ((brk > 0 && oc.c < oc.o) || (brk < 0 && oc.c > oc.o)) {
+            zones.push({ kind: 'OB', dir: brk, top: oc.h, bottom: oc.l,
+              confirmT: c.t, confirmIdx: i, touchedT: null, invalidT: null });
+            break;
+          }
+        }
+      }
+    }
+    return { events: events, zones: zones, trend: trend,
+             swingHigh: swingHigh, swingLow: swingLow, completed: done };
+  }
+
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
@@ -674,6 +854,8 @@
     serializeDrawings: serializeDrawings, deserializeDrawings: deserializeDrawings,
     dataToView: dataToView, viewToData: viewToData,
     defaultSpanMs: defaultSpanMs, tfSwitchView: tfSwitchView,
-    priceRangeForView: priceRangeForView
+    priceRangeForView: priceRangeForView,
+    completedCount: completedCount, superTrend: superTrend,
+    squeeze: squeeze, smc: smc
   };
 });
