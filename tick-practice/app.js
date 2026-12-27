@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v9 (day stop / day profit adjustable and
+/* Tick replay practice app v10 (H1 trend-state badge: last completed
+   H1 EMA20/50 regime up/range/down, updates only at H1 completions,
+   toggle persisted; v9 day stop / day profit adjustable and
    independently cancellable, persisted, mid-session changes recompute
    the lock immediately; v8 prior-day POC/VAH/VAL indicator lines:
    prior US regular session 09:30-16:00 ET, Dukascopy CFD tick volume,
@@ -13,7 +15,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '9';
+const VERSION = '10';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -35,6 +37,21 @@ const DRAW_KEY = 'tickPracticeDrawingsV1';
 const POC_KEY = 'tickPracticeShowPoc', VA_KEY = 'tickPracticeShowVa';
 let showPoc = TickEngine.parseBoolPref(localStorage.getItem(POC_KEY), true);
 let showVa = TickEngine.parseBoolPref(localStorage.getItem(VA_KEY), false);
+/* v10 H1 trend-state badge toggle: default on, persisted */
+const H1_TREND_KEY = 'tickPracticeShowH1Trend';
+let showH1Trend = TickEngine.parseBoolPref(localStorage.getItem(H1_TREND_KEY), true);
+function updateH1TrendBadge() {
+  const chip = $('chipH1Trend'), badge = $('h1TrendBadge');
+  if (!chip || !badge) return;
+  chip.classList.toggle('active', showH1Trend);
+  const r = showH1Trend && session
+    ? TickEngine.regimeAt(session.h1Regime, simNowMs) : null;
+  if (!r) { badge.style.display = 'none'; badge.textContent = ''; return; }
+  badge.style.display = 'inline-flex';
+  badge.className = r.state;
+  badge.innerHTML = `H1 趨勢：${TickEngine.regimeLabel(r.state)}` +
+    `<small>EMA20 ${r.ema20.toFixed(1)} · EMA50 ${r.ema50.toFixed(1)}</small>`;
+}
 /* v9 day-risk settings: persisted, applied to the live sim immediately */
 const DAY_RISK_KEY = 'tickPracticeDayRiskV1';
 let dayRisk = TickEngine.parseDayRiskSettings(localStorage.getItem(DAY_RISK_KEY));
@@ -495,6 +512,7 @@ function refresh() {
     $('orderHint').textContent = bs.hint;
   }
   updateDayRiskUI();
+  updateH1TrendBadge();
 }
 function updateQtyInfo() {
   if (!session) return;
@@ -608,6 +626,8 @@ function bind() {
   updateVpChips();
   $('chipPoc').onclick = () => { showPoc = !showPoc; localStorage.setItem(POC_KEY, showPoc ? '1' : '0'); updateVpChips(); draw(); };
   $('chipVa').onclick = () => { showVa = !showVa; localStorage.setItem(VA_KEY, showVa ? '1' : '0'); updateVpChips(); draw(); };
+  $('chipH1Trend').onclick = () => { showH1Trend = !showH1Trend; localStorage.setItem(H1_TREND_KEY, showH1Trend ? '1' : '0'); updateH1TrendBadge(); };
+  updateH1TrendBadge();
   const zoomCenter = () => Math.max(view.tMin, Math.min(view.tMax, simNowMs));
   $('btnZoomIn').onclick = () => zoomAt(0.6, zoomCenter());
   $('btnZoomOut').onclick = () => zoomAt(1.7, zoomCenter());

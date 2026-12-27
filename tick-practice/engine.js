@@ -617,6 +617,35 @@
       out.push({ kind: 'val', price: priorVP.val, label: '前日VAL' });
     return out;
   }
+  /* v10 H1 trend-state (regime) label. Exact definition from the
+     prior-low validation: H1 EMA20/50 (Dukascopy CFD bid, adjust=False,
+     min 60 bars), evaluated on the last completed H1 bar:
+       up:    close > EMA20 > EMA50 AND EMA20 > EMA20[3 bars ago]
+       down:  close < EMA20 < EMA50 AND EMA20 < EMA20[3 bars ago]
+       range: otherwise
+     Computed offline (build/add_h1_regime.py) into session.h1Regime:
+     [{tMs, state, close, ema20, ema50}] at 07:30 London + each H1
+     completion (08/09/10/11:00). Context filter only, not a signal. */
+  function classifyH1Regime(close, ema20, ema50, ema20_3) {
+    if (close > ema20 && ema20 > ema50 && ema20 > ema20_3) return 'up';
+    if (close < ema20 && ema20 < ema50 && ema20 < ema20_3) return 'down';
+    return 'range';
+  }
+  /* State in force at replay elapsed ms: latest entry with tMs <= elapsed.
+     Entries only exist at H1 completions, so the state can never change
+     mid-hour or use an unfinished bar (no look-ahead). */
+  function regimeAt(entries, elapsedMs) {
+    if (!entries || !entries.length) return null;
+    var cur = null;
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].tMs <= elapsedMs) cur = entries[i];
+      else break;
+    }
+    return cur;
+  }
+  function regimeLabel(state) {
+    return state === 'up' ? '上漲' : state === 'down' ? '下跌' : '盤整';
+  }
   /* localStorage toggle preference: null (unset) -> default. */
   function parseBoolPref(stored, def) {
     if (stored == null) return !!def;
@@ -626,6 +655,8 @@
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
+    classifyH1Regime: classifyH1Regime, regimeAt: regimeAt,
+    regimeLabel: regimeLabel,
     DAY_RISK_DEFAULTS: DAY_RISK_DEFAULTS,
     normalizeDayRiskSettings: normalizeDayRiskSettings,
     serializeDayRiskSettings: serializeDayRiskSettings,
