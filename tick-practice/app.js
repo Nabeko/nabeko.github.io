@@ -1,15 +1,15 @@
 'use strict';
-/* Tick replay practice app v15 (chained day: asia 08:00-11:30 Taipei ->
-   gap skipped -> euro 07:30-11:00 London -> overlap 06:00-09:30 ET,
-   one blind day, position/orders carry across segments and the gap,
-   gap-cross fills at first tick after gap, auto-flat 09:30 ET only;
-   no session-type selector. v13 SMC recent-segment scope; v11/v12
+/* Tick replay practice app v16 (chained day, fully continuous: asia
+   08:00 Taipei -> 07:30 London incl. midday -> euro 07:30-11:00 London
+   -> overlap 06:00-09:30 ET, one blind day 08:00 Taipei -> US open,
+   position/orders carry across segment boundaries, auto-flat 09:30 ET
+   only; no session-type selector. v13 SMC recent-segment scope; v11/v12
    SuperTrend/Squeeze/SMC; v10 H1 trend badge; v9 adjustable day risk;
    v8 prior-day POC; v5-v7 drawings in data coordinates).
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '15';
+const VERSION = '16';
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -17,7 +17,6 @@ let sim = null, playing = false, speed = 1;
 const TF_KEY = 'tickPracticeTf';
 let tfMin = [1,5,15,60].includes(+localStorage.getItem(TF_KEY)) ? +localStorage.getItem(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
-let gapFillPending = false, gapBannerUntilMs = -1;
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
 let crosshair = null; // {x,y}
@@ -45,7 +44,7 @@ let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
 let smcScope = TickEngine.parseSmcScopePref(localStorage.getItem(SMC_SCOPE_KEY));
 let indCache = { key:'', st:null, sq:null, smc:null };
-/* v15 chained day helpers (no session-type selector) */
+/* chained day helpers (no session-type selector) */
 function segments() { return (session && session.segments) || []; }
 function curSegment() { return TickEngine.segmentAt(segments(), simNowMs); }
 function startMin() { return session && session.startMin != null ? session.startMin : 480; }
@@ -61,8 +60,6 @@ function updateSegProgress() {
   if (sc) sc.textContent = cur
     ? `目前：${TickEngine.SESSION_TYPES[cur.type].label} · 台北 ${fmtClock(simNowMs)}`
     : (simNowMs >= durationMs ? '本日結束（09:30 ET 美股開盤平倉）' : '');
-  const gb = $('gapBanner');
-  if (gb) gb.style.display = simNowMs < gapBannerUntilMs ? 'block' : 'none';
 }
 function indicators(cs) {
   const stepMs = tfMin*60000;
@@ -233,7 +230,7 @@ async function newSession(meta) {
   $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 亞盤→歐盤→歐美重疊 · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
   updateVpChips();
-  logLine('新的一天（亞盤→歐盤→歐美重疊串聯）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始。持倉與掛單跨時段保留，午間空檔跳過，最後 09:30 ET 美股開盤自動平倉。');
+  logLine('新的一天（亞盤→歐盤→歐美重疊串聯，全天連續）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始，中午不中斷一路到最後 09:30 ET 美股開盤自動平倉。持倉與掛單跨時段保留。');
 }
 function resetSim() {
   sim = new TickEngine.Sim(session.symbol, {
@@ -244,7 +241,6 @@ function resetSim() {
     segments: segments()
   });
   cursor = 0; simNowMs = 0; playing = false; $('btnPlay').textContent = '▶ 播放';
-  gapFillPending = false; gapBannerUntilMs = -1;
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
   updateDayRiskUI();
   if (ticks.length) { sim.lastPrice = ticks[0][1]; sim.lastTimeMs = 0; }
@@ -255,40 +251,10 @@ function resetSim() {
 function advanceTo(targetMs) {
   targetMs = Math.min(targetMs, durationMs);
   const before = sim.events.length;
-  // v15 gap jump: replay clock never sits in the midday gap. Crossing
-  // asia end jumps straight to euro start (banner + log), preserving
-  // the overshoot so playback speed is unchanged; the first tick after
-  // the gap is flagged so carried orders/position fill as 跳空成交.
-  for (let guard = 0; guard < 4; guard++) {
-    // find a gap the clock is about to cross (target may land past the
-    // gap entirely, e.g. 逐 tick stepping to the first Euro tick)
-    let gap = null;
-    const segs = segments();
-    for (let i = 0; i + 1 < segs.length; i++) {
-      if (simNowMs < segs[i + 1].startMs && targetMs >= segs[i].endMs &&
-          segs[i + 1].startMs > segs[i].endMs) {
-        gap = { gapStartMs: segs[i].endMs, gapEndMs: segs[i + 1].startMs, next: segs[i + 1] };
-        break;
-      }
-    }
-    if (!gap) break;
-    const jumpTo = gap.gapEndMs + Math.max(0, targetMs - gap.gapStartMs);
-    // process ticks up to gap start first
-    while (cursor < ticks.length && ticks[cursor][0] <= gap.gapStartMs) {
-      sim.onTick(ticks[cursor][0], ticks[cursor][1]); cursor++;
-    }
-    simNowMs = gap.gapEndMs;
-    gapFillPending = true;
-    gapBannerUntilMs = gap.gapEndMs + 10 * 60e3;
-    const gb = $('gapBanner');
-    if (gb) gb.textContent = '⏭ 跳過午間空檔：亞盤結束 → 歐盤 07:30 London（持倉／掛單跨段保留，跳空穿價以歐盤首 tick 成交）';
-    logLine(`[${fmtClock(gap.gapEndMs)}] 跳過午間空檔，進入${TickEngine.SESSION_TYPES[gap.next.type].label}` +
-      (sim.position ? '（持倉跨段保留）' : sim.orders.length ? '（掛單跨段保留）' : ''));
-    targetMs = Math.min(jumpTo, durationMs);
-  }
+  // v16: fully continuous day (midday included) — plain tick advance,
+  // segment boundaries are labels only, normal fills throughout.
   while (cursor < ticks.length && ticks[cursor][0] <= targetMs) {
-    sim.onTick(ticks[cursor][0], ticks[cursor][1], { gap: gapFillPending });
-    gapFillPending = false;
+    sim.onTick(ticks[cursor][0], ticks[cursor][1]);
     cursor++;
   }
   simNowMs = targetMs;
@@ -415,15 +381,6 @@ function draw() {
     ctx.strokeStyle = '#30363d'; ctx.setLineDash([6, 4]);
     ctx.beginPath(); ctx.moveTo(X(d.tMs), 0); ctx.lineTo(X(d.tMs), plotH); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = '#8b949e'; ctx.fillText(d.label, X(d.tMs) + 4, 14);
-  }
-  // v15 gap shading (midday skipped interval: no candles, break shown)
-  const segs = segments();
-  for (let i = 0; i + 1 < segs.length; i++) {
-    const gx1 = X(segs[i].endMs), gx2 = X(segs[i + 1].startMs);
-    if (gx2 < 0 || gx1 > plotW || gx2 - gx1 < 2) continue;
-    ctx.fillStyle = 'rgba(210,153,34,0.08)';
-    ctx.fillRect(Math.max(0, gx1), 0, Math.min(plotW, gx2) - Math.max(0, gx1), plotH);
-    if (gx2 - gx1 > 70) { ctx.fillStyle = '#d29922'; ctx.fillText('午間空檔（跳過）', Math.max(0, gx1) + 4, 40); }
   }
   // chained-day segment markers
   const marks = TickEngine.chainMarkers(segs);

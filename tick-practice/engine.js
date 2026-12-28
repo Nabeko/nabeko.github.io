@@ -9,18 +9,19 @@
     ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 }
   };
 
-  /* v15 chained practice day: ONE blind day = same market, same date,
-     three segments in sequence (asia 08:00-11:30 Taipei, euro
-     07:30-11:00 London, overlap 06:00-09:30 ET ending at US open).
-     Replay skips the midday gap between asia end and euro start;
-     position/working orders carry across segments and the gap.
+  /* v16 chained practice day: ONE blind day = same market, same date,
+     three segments in sequence, fully continuous (asia 08:00 Taipei ->
+     07:30 London incl. midday, euro 07:30-11:00 London, overlap
+     06:00-09:30 ET ending at US open). No skipped interval: replay runs
+     08:00 Taipei straight through to the US open; position/working
+     orders carry across segment boundaries.
      SESSION_TYPES keeps per-segment labels/windows (also used to label
      legacy v14 single-segment history records). */
   var SESSION_TYPES = {
     euro: { label: '歐盤', window: '歐盤 07:30–11:00 London', startMin: 450,
       endLabel: '11:00' },
-    asia: { label: '亞盤', window: '亞盤 08:00–11:30 台北', startMin: 480,
-      endLabel: '11:30' },
+    asia: { label: '亞盤', window: '亞盤 08:00 台北→07:30 London', startMin: 480,
+      endLabel: '07:30' },
     overlap: { label: '歐美重疊', window: '歐美重疊 06:00–09:30 ET', startMin: 360,
       endLabel: '09:30' },
     chain: { label: '三時段串聯', window: '亞盤→歐盤→歐美重疊（一日串聯）', startMin: 480,
@@ -35,8 +36,9 @@
     if (t === 'all') return '全部';
     return SESSION_TYPES[sessionTypeOf(t)].label;
   }
-  /* Segment containing tMs (ms from Asia start), or null in the gap /
-     outside the day. segments: [{type,startMs,endMs}] sorted by start. */
+  /* Segment containing tMs (ms from Asia start), or null outside the
+     day. Segments are contiguous: asia.endMs === euro.startMs and
+     euro.endMs === overlap.startMs. */
   function segmentAt(segments, tMs) {
     if (!segments) return null;
     for (var i = 0; i < segments.length; i++)
@@ -47,17 +49,6 @@
     var seg = segmentAt(segments, tMs);
     return seg ? seg.type : null;
   }
-  /* If tMs falls in a gap between segments, return {gapStartMs,
-     gapEndMs, next} so replay can jump straight to the next segment;
-     otherwise null. Works for the midday gap and any DST-mismatch gap. */
-  function gapAt(segments, tMs) {
-    if (!segments || segmentAt(segments, tMs)) return null;
-    for (var i = 0; i + 1 < segments.length; i++)
-      if (tMs >= segments[i].endMs && tMs < segments[i + 1].startMs)
-        return { gapStartMs: segments[i].endMs, gapEndMs: segments[i + 1].startMs,
-                 next: segments[i + 1] };
-    return null;
-  }
   /* Chart markers for a chained day: [tMs, label, color]. */
   function chainMarkers(segments) {
     var by = {};
@@ -66,7 +57,6 @@
     if (by.asia) {
       out.push([by.asia.startMs, '08:00 台北', '#58a6ff']);
       out.push([by.asia.startMs + 90 * 60e3, '09:30 陸股開盤', '#d29922']);
-      out.push([by.asia.endMs, '亞盤結束', '#8b949e']);
     }
     if (by.euro) {
       out.push([by.euro.startMs, '歐盤 07:30', '#58a6ff']);
@@ -140,7 +130,7 @@
     this.dayProfitTarget = this.dayRisk.dayProfitEnabled ? this.dayRisk.dayProfitUsd : null;
     this.sessionEndMs = opts.sessionEndMs != null ? opts.sessionEndMs : 3.5 * 3600 * 1000;
     this.sessionEndLabel = opts.sessionEndLabel || '09:30';
-    this.segments = opts.segments || null; // v15 chained day segments
+    this.segments = opts.segments || null; // chained day segments (contiguous)
     this.orders = [];        // working entry orders
     this.position = null;    // {side:+1/-1, qty, entry, sl, tp, initialRiskUsd, entryTimeMs}
     this.realizedUsd = 0;
@@ -296,14 +286,9 @@
              newlyLocked: !wasLocked && this.locked };
   };
 
-  /* Process one tick. tMs = ms from Asia start (chained day).
-     opts.gap = this is the first tick after a skipped gap (midday):
-     orders/position carried across the gap fill at THIS tick if the
-     gap jump crossed their price — limit/TP at the tick price (not
-     the stale order price), stop entry/SL at tick +/- slippage —
-     logged as 跳空成交. */
-  Sim.prototype.onTick = function (tMs, price, opts) {
-    var gap = !!(opts && opts.gap);
+  /* Process one tick. tMs = ms from Asia start (chained day, continuous
+     08:00 Taipei -> 09:30 ET; normal fills throughout, incl. midday). */
+  Sim.prototype.onTick = function (tMs, price) {
     this.lastPrice = price; this.lastTimeMs = tMs;
 
     // auto-flat only at final segment end (09:30 ET US open)
@@ -315,19 +300,19 @@
     }
     if (this.locked) return;
 
-    // working entry orders (carry across segments/gap)
+    // working entry orders (carry across segment boundaries)
     if (!this.position && this.orders.length) {
       var o = this.orders[0];
       var fill = null, how = '';
       if (o.type === 'limit') {
         if ((o.side > 0 && price <= o.price) || (o.side < 0 && price >= o.price)) {
-          fill = gap ? price : o.price;
-          how = gap ? '跳空成交（午間空檔，限價以跳空後首 tick 計）' : '限價成交';
+          fill = o.price;
+          how = '限價成交';
         }
       } else if (o.type === 'stop') {
         if ((o.side > 0 && price >= o.price) || (o.side < 0 && price <= o.price)) {
           fill = price + o.side * this.spec.slippage;
-          how = gap ? '跳空成交（午間空檔，觸價含滑價）' : '觸價成交（含滑價）';
+          how = '觸價成交（含滑價）';
         }
       }
       if (fill != null) this.openPosition(o, fill, tMs, how);
@@ -337,11 +322,9 @@
     if (this.position) {
       var p = this.position;
       if (p.sl != null && ((p.side > 0 && price <= p.sl) || (p.side < 0 && price >= p.sl))) {
-        this.closePosition(price - p.side * this.spec.slippage, tMs,
-          gap ? '停損（跳空成交）' : '停損');
+        this.closePosition(price - p.side * this.spec.slippage, tMs, '停損');
       } else if (p.tp != null && ((p.side > 0 && price >= p.tp) || (p.side < 0 && price <= p.tp))) {
-        this.closePosition(gap ? price : p.tp, tMs,
-          gap ? '停利（跳空成交）' : '停利');
+        this.closePosition(p.tp, tMs, '停利');
       }
     }
 
@@ -991,6 +974,6 @@
     SESSION_TYPES: SESSION_TYPES, SEGMENT_ORDER: SEGMENT_ORDER,
     sessionTypeOf: sessionTypeOf, sessionTypeLabel: sessionTypeLabel,
     segmentAt: segmentAt, segmentTypeAt: segmentTypeAt,
-    gapAt: gapAt, chainMarkers: chainMarkers
+    chainMarkers: chainMarkers
   };
 });
