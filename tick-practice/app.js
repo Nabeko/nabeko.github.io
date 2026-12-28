@@ -1,5 +1,5 @@
 'use strict';
-/* Tick replay practice app v13 (v13 SMC display scope: default only the
+/* Tick replay practice app v14 (v14 session types: euro 07:30-11:00 London / asia 08:00-11:30 Taipei / overlap 06:00-09:30 ET, selector persisted, markers/clock/auto-flat per type; v13 SMC display scope: default only the
    most recent structure leg, selector 最近一段/最近三段/全部 persisted,
    display-only filter; v11 SuperTrend+Squeeze, v12 SMC simplified: internal-5 BOS/CHoCH/OB/FVG, all blind-safe confirmed-only events, toggles default off persisted, indicators follow chart timeframe; v10 (H1 trend-state badge: last completed
    H1 EMA20/50 regime up/range/down, updates only at H1 completions,
@@ -17,7 +17,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '13';
+const VERSION = '14';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -52,6 +52,23 @@ let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
 let smcScope = TickEngine.parseSmcScopePref(localStorage.getItem(SMC_SCOPE_KEY));
 let indCache = { key:'', st:null, sq:null, smc:null };
+/* v14 session-type selector: 全部/歐盤/亞盤/歐美重疊, persisted */
+const SESSION_TYPE_KEY = 'tickPracticeSessionType';
+let sessionTypePref = TickEngine.parseSessionTypePref(localStorage.getItem(SESSION_TYPE_KEY));
+function curType() { return TickEngine.sessionTypeOf(session); }
+function curTypeCfg() { return TickEngine.SESSION_TYPES[curType()]; }
+function startMin() { return session && session.startMin != null ? session.startMin : curTypeCfg().startMin; }
+function updateSessionTypeUI() {
+  const sel = $('sessionTypeSel');
+  if (sel) sel.value = sessionTypePref;
+  const pool = TickEngine.filterSessionsByType(sessions, sessionTypePref);
+  const info = $('sessionTypeInfo');
+  if (info) info.textContent = sessions.length
+    ? `（${TickEngine.sessionTypeLabel(sessionTypePref)} ${pool.length}/${sessions.length} 場）` : '';
+  const badge = $('sessionWindow');
+  if (badge && session) badge.textContent =
+    `前 3 日 K 線 + ${curTypeCfg().window} 回放（盲測，日期隱藏）`;
+}
 function indicators(cs) {
   const stepMs = tfMin*60000;
   const key = [tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC,smcScope].join(':');
@@ -186,14 +203,14 @@ function decodeTicks(b64) {
   while (i < bytes.length) { t += rv(); const z = rv(); p += (z % 2 === 0) ? z / 2 : -(z + 1) / 2; out.push([t, p / 1000]); }
   return out;
 }
-/* relative London clock label: tMs from session-day 07:30; day label from ctxDays */
+/* relative local clock label: tMs from session start (per type); day label from ctxDays */
 function dayLabel(tMs) {
   let lab = '本日';
   for (const d of ctxDays) if (tMs >= d.tMs) lab = d.label;
   return lab;
 }
 function fmtClock(ms) {
-  const total = 450 * 60 + Math.floor(ms / 1000);
+  const total = startMin() * 60 + Math.floor(ms / 1000);
   const daySec = ((total % 86400) + 86400) % 86400;
   const h = String(Math.floor(daySec / 3600)).padStart(2, '0');
   const m = String(Math.floor(daySec % 3600 / 60)).padStart(2, '0');
@@ -208,7 +225,10 @@ async function loadSessions() {
   sessions = j.sessions;
 }
 async function newSession(meta) {
-  meta = meta || sessions[Math.floor(Math.random() * sessions.length)];
+  if (!meta) {
+    const pool = TickEngine.filterSessionsByType(sessions, sessionTypePref);
+    meta = pool[Math.floor(Math.random() * pool.length)];
+  }
   const r = await fetch(meta.file + '?v=' + VERSION); const j = await r.json();
   session = j; ticks = decodeTicks(j.ticks);
   loadDrawingsFor(j.id); updateDrawHint();
@@ -218,16 +238,18 @@ async function newSession(meta) {
   const sl = j.symbol === 'NQ' ? 10 : 2.5;
   $('slPts').value = sl; $('tpPts').value = sl * 2;
   resetSim();
-  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
+  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· ${curTypeCfg().window} · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
+  updateSessionTypeUI();
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
   updateVpChips();
-  logLine('新場次：左邊是前幾日 K 線（可拖曳往回看），按播放開始。點圖表價格位置直接掛單。');
+  logLine(`新場次（${curTypeCfg().window}）：左邊是前幾日 K 線（可拖曳往回看），按播放開始。點圖表價格位置直接掛單，${curTypeCfg().endLabel} 自動平倉。`);
 }
 function resetSim() {
   sim = new TickEngine.Sim(session.symbol, {
     riskBudget: +$('riskBudget').value || 200,
     dayRisk,
-    sessionEndMs: DURATION_MS
+    sessionEndMs: DURATION_MS,
+    sessionEndLabel: curTypeCfg().endLabel
   });
   cursor = 0; simNowMs = 0; playing = false; $('btnPlay').textContent = '▶ 播放';
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
@@ -274,10 +296,10 @@ function logLine(text) {
 /* ---------- candles: prior-days context + live session ticks ---------- */
 let candleCache = { key: '', list: [] };
 function allCandles() {
-  const key = tfMin + ':' + cursor;
+  const key = tfMin + ':' + cursor + ':' + (session ? session.id : '');
   if (candleCache.key === key) return candleCache.list;
   // wall-clock aligned buckets (H1 =整點), see engine.aggregateCandles
-  const list = TickEngine.aggregateCandles(ctxCandles1m, ticks, cursor, tfMin);
+  const list = TickEngine.aggregateCandles(ctxCandles1m, ticks, cursor, tfMin, startMin());
   candleCache = { key, list };
   return list;
 }
@@ -355,7 +377,7 @@ function draw() {
   const spanH = (view.tMax - view.tMin) / 3600e3;
   const tStep = spanH > 48 ? 12 * 3600e3 : spanH > 12 ? 3 * 3600e3 : spanH > 4 ? 3600e3 : 30 * 60e3;
   ctx.fillStyle = '#8b949e';
-  const gridOff = 450 * 60000; // t=0 is 07:30; grid lines on wall-clock boundaries
+  const gridOff = startMin() * 60000; // grid lines on local wall-clock boundaries
   for (let t = Math.ceil((view.tMin + gridOff) / tStep) * tStep - gridOff; t <= view.tMax; t += tStep) {
     ctx.strokeStyle = '#1a1f27';
     ctx.beginPath(); ctx.moveTo(X(t), 0); ctx.lineTo(X(t), plotH); ctx.stroke();
@@ -368,8 +390,8 @@ function draw() {
     ctx.beginPath(); ctx.moveTo(X(d.tMs), 0); ctx.lineTo(X(d.tMs), plotH); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = '#8b949e'; ctx.fillText(d.label, X(d.tMs) + 4, 14);
   }
-  // session markers: 07:30 start, 08:00 open, 11:00 end
-  const marks = [[0, '07:30', '#58a6ff'], [30 * 60e3, '08:00 開盤', '#d29922'], [DURATION_MS, '11:00', '#f85149']];
+  // session markers per type (start / key event / auto-flat end)
+  const marks = TickEngine.sessionMarkers(curType());
   for (const [t, lab, col] of marks) {
     if (t < view.tMin || t > view.tMax) continue;
     ctx.strokeStyle = col; ctx.setLineDash([4, 4]);
@@ -660,6 +682,7 @@ function finishSession() {
   const totalR = sim.trades.reduce((a, t) => a + (t.r || 0), 0);
   hist.push({
     at: new Date().toISOString(), symbol: session.symbol,
+    sessionType: curType(),
     reveal: revealed ? atob(session.reveal) : null,
     trades: sim.trades, realizedUsd: sim.realizedUsd, totalR,
     drawings: JSON.parse(TickEngine.serializeDrawings(drawings)),
@@ -680,7 +703,7 @@ function renderHist() {
     ? `${hist.length} 場 · ${all.length} 筆 · 勝率 ${all.length ? Math.round(wins / all.length * 100) : 0}% · 累計 ${fmtUsd(totUsd)} · ${totR >= 0 ? '+' : ''}${totR.toFixed(2)}R`
     : '尚無紀錄';
   $('histTable').querySelector('tbody').innerHTML = hist.slice(-8).reverse().map(h =>
-    `<tr><td>${h.symbol}${h.reveal ? ' ' + h.reveal.split(' ')[1] : '（盲測）'}</td><td>${h.trades.length}</td>` +
+    `<tr><td>${h.symbol} ${TickEngine.sessionTypeLabel(TickEngine.sessionTypeOf(h))}${h.reveal ? ' ' + h.reveal.split(' ')[1] : '（盲測）'}</td><td>${h.trades.length}</td>` +
     `<td class="${h.realizedUsd >= 0 ? 'pos' : 'neg'}">${fmtUsd(h.realizedUsd)}</td><td>${h.totalR >= 0 ? '+' : ''}${h.totalR.toFixed(2)}</td></tr>`).join('');
 }
 
@@ -746,6 +769,13 @@ function bind() {
   updateDrawHint();
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
+  updateSessionTypeUI();
+  $('sessionTypeSel').onchange = () => {
+    sessionTypePref = TickEngine.parseSessionTypePref($('sessionTypeSel').value);
+    localStorage.setItem(SESSION_TYPE_KEY, sessionTypePref);
+    updateSessionTypeUI();
+    logLine(`時段選擇：${TickEngine.sessionTypeLabel(sessionTypePref)}（按「新隨機場次」從此時段抽）`);
+  };
   $('btnNew').onclick = () => newSession();
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
@@ -850,7 +880,8 @@ function bind() {
     const payload = JSON.stringify({
       history: loadHist(),
       drawingsBySession: loadAllDrawings(),
-      dayRiskSettings: { ...dayRisk }
+      dayRiskSettings: { ...dayRisk },
+      sessionTypePref
     }, null, 1);
     const blob = new Blob([payload], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);

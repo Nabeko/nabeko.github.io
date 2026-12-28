@@ -9,6 +9,45 @@
     ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 }
   };
 
+  /* v14 session types (all 3.5h blind tick replay, auto-flat at end):
+     euro 07:30-11:00 London, asia 08:00-11:30 Taipei,
+     overlap 06:00-09:30 ET (ends at US open). startMin = local start
+     minute-of-day, used for clock labels + wall-clock candle buckets.
+     markers: [tMs from start, label, color]. */
+  var SESSION_TYPES = {
+    euro: { label: '歐盤', window: '歐盤 07:30–11:00 London', startMin: 450,
+      endLabel: '11:00',
+      markers: [[0, '07:30', '#58a6ff'], [30 * 60e3, '08:00 開盤', '#d29922'],
+                [3.5 * 3600e3, '11:00', '#f85149']] },
+    asia: { label: '亞盤', window: '亞盤 08:00–11:30 台北', startMin: 480,
+      endLabel: '11:30',
+      markers: [[0, '08:00 台北', '#58a6ff'], [90 * 60e3, '09:30 陸股開盤', '#d29922'],
+                [3.5 * 3600e3, '11:30', '#f85149']] },
+    overlap: { label: '歐美重疊', window: '歐美重疊 06:00–09:30 ET', startMin: 360,
+      endLabel: '09:30',
+      markers: [[0, '06:00 ET', '#58a6ff'], [150 * 60e3, '08:30 數據', '#d29922'],
+                [3.5 * 3600e3, '09:30 美股開盤', '#f85149']] }
+  };
+  var SESSION_TYPE_PREFS = ['all', 'euro', 'asia', 'overlap'];
+  function sessionTypeOf(x) {
+    var t = x && (typeof x === 'string' ? x : x.sessionType);
+    return SESSION_TYPES[t] ? t : 'euro'; // legacy sessions/logs = euro
+  }
+  function parseSessionTypePref(stored) {
+    return SESSION_TYPE_PREFS.indexOf(stored) >= 0 ? stored : 'all';
+  }
+  function sessionTypeLabel(pref) {
+    return pref === 'all' ? '全部' : SESSION_TYPES[sessionTypeOf(pref)].label;
+  }
+  function filterSessionsByType(sessions, pref) {
+    pref = parseSessionTypePref(pref);
+    if (pref === 'all') return (sessions || []).slice();
+    return (sessions || []).filter(function (x) { return sessionTypeOf(x) === pref; });
+  }
+  function sessionMarkers(type) {
+    return SESSION_TYPES[sessionTypeOf(type)].markers.map(function (m) { return m.slice(); });
+  }
+
   /* v9 day-risk settings: daily stop / daily profit thresholds, each
      adjustable and independently cancellable. Amounts are positive US$;
      invalid amounts fall back to the previous/default value so a bad
@@ -68,6 +107,7 @@
     this.dayLossLimit = this.dayRisk.dayStopEnabled ? -this.dayRisk.dayStopUsd : null;
     this.dayProfitTarget = this.dayRisk.dayProfitEnabled ? this.dayRisk.dayProfitUsd : null;
     this.sessionEndMs = opts.sessionEndMs != null ? opts.sessionEndMs : 3.5 * 3600 * 1000;
+    this.sessionEndLabel = opts.sessionEndLabel || '11:00';
     this.orders = [];        // working entry orders
     this.position = null;    // {side:+1/-1, qty, entry, sl, tp, initialRiskUsd, entryTimeMs}
     this.realizedUsd = 0;
@@ -220,15 +260,16 @@
              newlyLocked: !wasLocked && this.locked };
   };
 
-  /* Process one tick. tMs = ms from session start (07:30 London). */
+  /* Process one tick. tMs = ms from session start (per session type). */
   Sim.prototype.onTick = function (tMs, price) {
     this.lastPrice = price; this.lastTimeMs = tMs;
 
-    // auto-flat at session end (11:00 London)
+    // auto-flat at session end (per session type: 11:00 London /
+    // 11:30 Taipei / 09:30 ET)
     if (tMs >= this.sessionEndMs) {
       this.ended = true;
-      if (this.position) this.flatten('11:00 自動平倉');
-      if (this.orders.length) { this.orders = []; this.log(tMs, '11:00 取消未成交掛單'); }
+      if (this.position) this.flatten(this.sessionEndLabel + ' 自動平倉');
+      if (this.orders.length) { this.orders = []; this.log(tMs, this.sessionEndLabel + ' 取消未成交掛單'); }
       return;
     }
     if (this.locked) return;
@@ -266,7 +307,7 @@
      Replaces (cancels) any working order first; rejected while position open. */
   Sim.prototype.placeMarketBracket = function (side, qty, slPts, tpPts) {
     if (this.locked) return { ok: false, error: '當日已鎖定（' + this.lockReason + '）' };
-    if (this.ended) return { ok: false, error: '本場已結束（11:00）' };
+    if (this.ended) return { ok: false, error: '本場已結束（' + this.sessionEndLabel + '）' };
     if (this.position) return { ok: false, error: '已有持倉，先全部出場再下新單' };
     if (this.lastPrice == null) return { ok: false, error: '尚無報價' };
     if (!(qty >= 1)) return { ok: false, error: '口數需 ≥ 1' };
@@ -293,7 +334,7 @@
   /* v3: enable/disable state for the big 買入/賣出/全部出場 buttons. */
   Sim.prototype.buttonState = function () {
     if (this.locked) return { canBuy: false, canSell: false, canFlatten: false, hint: '當日已鎖定停手（' + this.lockReason + '）' };
-    if (this.ended) return { canBuy: false, canSell: false, canFlatten: false, hint: '本場已結束（11:00），可重跑或開新場' };
+    if (this.ended) return { canBuy: false, canSell: false, canFlatten: false, hint: '本場已結束（' + this.sessionEndLabel + '），可重跑或開新場' };
     if (this.lastPrice == null) return { canBuy: false, canSell: false, canFlatten: false, hint: '尚無報價' };
     if (this.position) return { canBuy: false, canSell: false, canFlatten: true, hint: '持倉中：買入/賣出停用（不加碼、不反手），要離場按「全部出場」；停損/停利線可直接拖曳' };
     if (this.orders.length) return { canBuy: true, canSell: true, canFlatten: true, hint: '有掛單中：按買入/賣出會先取消掛單再市價進場；「全部出場」只取消掛單' };
@@ -376,15 +417,16 @@
      (tfMin divides 450) this equals floor(t/step)*step; for H1 buckets start
      at t = -30min, +30min, +90min... i.e. 07:00, 08:00, 09:00 London.
      ctxCandles: [{t,o,h,l,c}] 1m, ticks: [[tMs,price]...], cursor: ticks consumed. */
-  var SESSION_START_MIN = 450; // 07:30
-  function bucketStart(tMs, tfMin) {
-    var step = tfMin * 60000, off = SESSION_START_MIN * 60000;
+  var SESSION_START_MIN = 450; // euro 07:30 London (legacy default)
+  function bucketStart(tMs, tfMin, startMin) {
+    var step = tfMin * 60000;
+    var off = (startMin != null ? startMin : SESSION_START_MIN) * 60000;
     return Math.floor((tMs + off) / step) * step - off;
   }
-  function aggregateCandles(ctxCandles, ticks, cursor, tfMin) {
+  function aggregateCandles(ctxCandles, ticks, cursor, tfMin, startMin) {
     var map = new Map();
     function put(t, o, h, l, c) {
-      var k = bucketStart(t, tfMin);
+      var k = bucketStart(t, tfMin, startMin);
       var x = map.get(k);
       if (!x) { x = { t: k, o: o, h: h, l: l, c: c }; map.set(k, x); }
       if (h > x.h) x.h = h;
@@ -900,6 +942,11 @@
     completedCount: completedCount, superTrend: superTrend,
     squeeze: squeeze, smc: smc,
     parseSmcScopePref: parseSmcScopePref, smcScopeLabel: smcScopeLabel,
-    smcScopeFilter: smcScopeFilter
+    smcScopeFilter: smcScopeFilter,
+    SESSION_TYPES: SESSION_TYPES, sessionTypeOf: sessionTypeOf,
+    parseSessionTypePref: parseSessionTypePref,
+    sessionTypeLabel: sessionTypeLabel,
+    filterSessionsByType: filterSessionsByType,
+    sessionMarkers: sessionMarkers
   };
 });
