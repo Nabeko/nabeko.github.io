@@ -773,6 +773,7 @@
     var done = completedCount(candles, stepMs, nowMs);
     var events = [], zones = [], trend = 0;
     var swingHigh = null, swingLow = null; // {price, idx, broken}
+    var lastSwingT = null; // candle time of most recent confirmed swing extreme
     function updateZones(c, idx) {
       zones.forEach(function (z) {
         if (z.invalidT != null || idx <= z.confirmIdx) return;
@@ -799,6 +800,7 @@
         }
         if (isH) swingHigh = { price: candles[sIdx].h, idx: sIdx, broken: false };
         if (isL) swingLow = { price: candles[sIdx].l, idx: sIdx, broken: false };
+        if (isH || isL) lastSwingT = candles[sIdx].t;
       }
       // FVG confirmed at this (third) candle
       if (i >= 2) {
@@ -814,7 +816,9 @@
       else if (swingLow && !swingLow.broken && c.c < swingLow.price) brk = -1;
       if (brk) {
         var kind = (trend === 0 || trend === brk) ? 'BOS' : 'CHoCH';
-        events.push({ kind: kind, dir: brk, t: c.t, price: brk > 0 ? swingHigh.price : swingLow.price });
+        var brokenSwing = brk > 0 ? swingHigh : swingLow;
+        events.push({ kind: kind, dir: brk, t: c.t, price: brokenSwing.price,
+          swingT: candles[brokenSwing.idx].t, swingIdx: brokenSwing.idx });
         if (brk > 0) swingHigh.broken = true; else swingLow.broken = true;
         trend = brk;
         // order block: last opposite candle before breaking candle
@@ -829,7 +833,45 @@
       }
     }
     return { events: events, zones: zones, trend: trend,
-             swingHigh: swingHigh, swingLow: swingLow, completed: done };
+             swingHigh: swingHigh, swingLow: swingLow, completed: done,
+             lastSwingT: lastSwingT };
+  }
+  /* v13 SMC display scope (display-only; computation unchanged).
+     One "leg/segment" = one structure break (BOS/CHoCH). A leg starts
+     at the broken swing extreme candle (event.swingT): zones confirmed
+     at/after that candle belong to the leg — this keeps the OB created
+     at the break and FVGs formed during the breakout move, and drops
+     everything from older legs. 'recent1' (default) shows only the
+     latest leg, 'recent3' the last three legs, 'all' is v12 behaviour.
+     Before any break, the current segment starts at the most recent
+     confirmed swing extreme (lastSwingT); zones confirmed before it
+     are hidden. As replay advances and a new break forms, the cutoff
+     moves forward and older elements drop off — intended. */
+  var SMC_SCOPES = ['recent1', 'recent3', 'all'];
+  function parseSmcScopePref(stored) {
+    return SMC_SCOPES.indexOf(stored) >= 0 ? stored : 'recent1';
+  }
+  function smcScopeLabel(scope) {
+    return scope === 'all' ? '全部' : scope === 'recent3' ? '最近三段' : '最近一段';
+  }
+  function smcScopeFilter(m, scope) {
+    scope = parseSmcScopePref(scope);
+    var out = { events: m.events, zones: m.zones, trend: m.trend,
+      swingHigh: m.swingHigh, swingLow: m.swingLow, completed: m.completed,
+      lastSwingT: m.lastSwingT, scope: scope, cutoffT: null,
+      totalEvents: m.events.length, totalZones: m.zones.length };
+    if (scope === 'all') return out;
+    var legs = scope === 'recent3' ? 3 : 1;
+    if (m.events.length) {
+      var anchor = m.events[Math.max(0, m.events.length - legs)];
+      out.cutoffT = anchor.swingT != null ? anchor.swingT : anchor.t;
+      out.events = m.events.slice(-legs);
+    } else {
+      out.cutoffT = m.lastSwingT != null ? m.lastSwingT : null;
+    }
+    if (out.cutoffT != null)
+      out.zones = m.zones.filter(function (z) { return z.confirmT >= out.cutoffT; });
+    return out;
   }
 
   return {
@@ -856,6 +898,8 @@
     defaultSpanMs: defaultSpanMs, tfSwitchView: tfSwitchView,
     priceRangeForView: priceRangeForView,
     completedCount: completedCount, superTrend: superTrend,
-    squeeze: squeeze, smc: smc
+    squeeze: squeeze, smc: smc,
+    parseSmcScopePref: parseSmcScopePref, smcScopeLabel: smcScopeLabel,
+    smcScopeFilter: smcScopeFilter
   };
 });

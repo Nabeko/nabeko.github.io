@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v12 (v11 SuperTrend+Squeeze, v12 SMC simplified: internal-5 BOS/CHoCH/OB/FVG, all blind-safe confirmed-only events, toggles default off persisted, indicators follow chart timeframe; v10 (H1 trend-state badge: last completed
+/* Tick replay practice app v13 (v13 SMC display scope: default only the
+   most recent structure leg, selector 最近一段/最近三段/全部 persisted,
+   display-only filter; v11 SuperTrend+Squeeze, v12 SMC simplified: internal-5 BOS/CHoCH/OB/FVG, all blind-safe confirmed-only events, toggles default off persisted, indicators follow chart timeframe; v10 (H1 trend-state badge: last completed
    H1 EMA20/50 regime up/range/down, updates only at H1 completions,
    toggle persisted; v9 day stop / day profit adjustable and
    independently cancellable, persisted, mid-session changes recompute
@@ -15,7 +17,7 @@
    Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '12';
+const VERSION = '13';
 const DURATION_MS = 3.5 * 3600 * 1000;
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
@@ -45,15 +47,19 @@ const ST_KEY='tickPracticeShowSuperTrend', SQ_KEY='tickPracticeShowSqueeze', SMC
 let showST = TickEngine.parseBoolPref(localStorage.getItem(ST_KEY), false);
 let showSQ = TickEngine.parseBoolPref(localStorage.getItem(SQ_KEY), false);
 let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
+/* v13 SMC display scope: default 最近一段 (latest structure leg only),
+   persisted; display-only, computation/no-lookahead unchanged */
+const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
+let smcScope = TickEngine.parseSmcScopePref(localStorage.getItem(SMC_SCOPE_KEY));
 let indCache = { key:'', st:null, sq:null, smc:null };
 function indicators(cs) {
   const stepMs = tfMin*60000;
-  const key = [tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC].join(':');
+  const key = [tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC,smcScope].join(':');
   if (indCache.key !== key) {
     indCache = { key,
       st: showST ? TickEngine.superTrend(cs, stepMs, simNowMs) : null,
       sq: showSQ ? TickEngine.squeeze(cs, stepMs, simNowMs) : null,
-      smc: showSMC ? TickEngine.smc(cs, stepMs, simNowMs) : null };
+      smc: showSMC ? TickEngine.smcScopeFilter(TickEngine.smc(cs, stepMs, simNowMs), smcScope) : null };
   }
   return indCache;
 }
@@ -62,6 +68,8 @@ function updateIndUI(cs) {
   for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC]]) {
     const el=$(id); if(el) el.classList.toggle('active',on);
   }
+  const scopeSel = $('smcScope');
+  if (scopeSel) { scopeSel.value = smcScope; scopeSel.disabled = !showSMC; }
   const el=$('indInfo'); if(!el) return;
   if(!showST && !showSQ && !showSMC){ el.textContent=''; return; }
   const ind = indicators(cs || allCandles()), parts=[tfLabel()];
@@ -74,7 +82,7 @@ function updateIndUI(cs) {
     const near=live.length&&sim&&sim.lastPrice!=null?live.reduce((a,z)=>{
       const d=sim.lastPrice>z.top?sim.lastPrice-z.top:sim.lastPrice<z.bottom?z.bottom-sim.lastPrice:0;
       return !a||d<a.d?{z,d}:a;},null):null;
-    parts.push(`SMC 結構${m.trend>0?'多頭':m.trend<0?'空頭':'未定'}`+
+    parts.push(`SMC 顯示範圍：${TickEngine.smcScopeLabel(m.scope)}（區 ${m.zones.length}/${m.totalZones}・事件 ${m.events.length}/${m.totalEvents}）・結構${m.trend>0?'多頭':m.trend<0?'空頭':'未定'}`+
       (near?`・最近${near.z.dir>0?'多':'空'}${near.z.kind} ${near.z.bottom.toFixed(2)}–${near.z.top.toFixed(2)}（距 ${near.d.toFixed(2)}pt${near.d===0?'，價格在區內':''}）`:'・無有效區')); }
   el.textContent = parts.join('｜');
 }
@@ -750,6 +758,11 @@ function bind() {
   indChip('chipST',()=>showST,v=>showST=v,ST_KEY);
   indChip('chipSQ',()=>showSQ,v=>showSQ=v,SQ_KEY);
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
+  $('smcScope').onchange = () => {
+    smcScope = TickEngine.parseSmcScopePref($('smcScope').value);
+    localStorage.setItem(SMC_SCOPE_KEY, smcScope);
+    indCache.key=''; updateIndUI(); draw();
+  };
   updateIndUI();
   const zoomCenter = () => Math.max(view.tMin, Math.min(view.tMax, simNowMs));
   $('btnZoomIn').onclick = () => zoomAt(0.6, zoomCenter());
