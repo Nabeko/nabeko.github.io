@@ -9,43 +9,75 @@
     ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 }
   };
 
-  /* v14 session types (all 3.5h blind tick replay, auto-flat at end):
-     euro 07:30-11:00 London, asia 08:00-11:30 Taipei,
-     overlap 06:00-09:30 ET (ends at US open). startMin = local start
-     minute-of-day, used for clock labels + wall-clock candle buckets.
-     markers: [tMs from start, label, color]. */
+  /* v15 chained practice day: ONE blind day = same market, same date,
+     three segments in sequence (asia 08:00-11:30 Taipei, euro
+     07:30-11:00 London, overlap 06:00-09:30 ET ending at US open).
+     Replay skips the midday gap between asia end and euro start;
+     position/working orders carry across segments and the gap.
+     SESSION_TYPES keeps per-segment labels/windows (also used to label
+     legacy v14 single-segment history records). */
   var SESSION_TYPES = {
     euro: { label: '歐盤', window: '歐盤 07:30–11:00 London', startMin: 450,
-      endLabel: '11:00',
-      markers: [[0, '07:30', '#58a6ff'], [30 * 60e3, '08:00 開盤', '#d29922'],
-                [3.5 * 3600e3, '11:00', '#f85149']] },
+      endLabel: '11:00' },
     asia: { label: '亞盤', window: '亞盤 08:00–11:30 台北', startMin: 480,
-      endLabel: '11:30',
-      markers: [[0, '08:00 台北', '#58a6ff'], [90 * 60e3, '09:30 陸股開盤', '#d29922'],
-                [3.5 * 3600e3, '11:30', '#f85149']] },
+      endLabel: '11:30' },
     overlap: { label: '歐美重疊', window: '歐美重疊 06:00–09:30 ET', startMin: 360,
-      endLabel: '09:30',
-      markers: [[0, '06:00 ET', '#58a6ff'], [150 * 60e3, '08:30 數據', '#d29922'],
-                [3.5 * 3600e3, '09:30 美股開盤', '#f85149']] }
+      endLabel: '09:30' },
+    chain: { label: '三時段串聯', window: '亞盤→歐盤→歐美重疊（一日串聯）', startMin: 480,
+      endLabel: '09:30' }
   };
-  var SESSION_TYPE_PREFS = ['all', 'euro', 'asia', 'overlap'];
+  var SEGMENT_ORDER = ['asia', 'euro', 'overlap'];
   function sessionTypeOf(x) {
     var t = x && (typeof x === 'string' ? x : x.sessionType);
     return SESSION_TYPES[t] ? t : 'euro'; // legacy sessions/logs = euro
   }
-  function parseSessionTypePref(stored) {
-    return SESSION_TYPE_PREFS.indexOf(stored) >= 0 ? stored : 'all';
+  function sessionTypeLabel(t) {
+    if (t === 'all') return '全部';
+    return SESSION_TYPES[sessionTypeOf(t)].label;
   }
-  function sessionTypeLabel(pref) {
-    return pref === 'all' ? '全部' : SESSION_TYPES[sessionTypeOf(pref)].label;
+  /* Segment containing tMs (ms from Asia start), or null in the gap /
+     outside the day. segments: [{type,startMs,endMs}] sorted by start. */
+  function segmentAt(segments, tMs) {
+    if (!segments) return null;
+    for (var i = 0; i < segments.length; i++)
+      if (tMs >= segments[i].startMs && tMs < segments[i].endMs) return segments[i];
+    return null;
   }
-  function filterSessionsByType(sessions, pref) {
-    pref = parseSessionTypePref(pref);
-    if (pref === 'all') return (sessions || []).slice();
-    return (sessions || []).filter(function (x) { return sessionTypeOf(x) === pref; });
+  function segmentTypeAt(segments, tMs) {
+    var seg = segmentAt(segments, tMs);
+    return seg ? seg.type : null;
   }
-  function sessionMarkers(type) {
-    return SESSION_TYPES[sessionTypeOf(type)].markers.map(function (m) { return m.slice(); });
+  /* If tMs falls in a gap between segments, return {gapStartMs,
+     gapEndMs, next} so replay can jump straight to the next segment;
+     otherwise null. Works for the midday gap and any DST-mismatch gap. */
+  function gapAt(segments, tMs) {
+    if (!segments || segmentAt(segments, tMs)) return null;
+    for (var i = 0; i + 1 < segments.length; i++)
+      if (tMs >= segments[i].endMs && tMs < segments[i + 1].startMs)
+        return { gapStartMs: segments[i].endMs, gapEndMs: segments[i + 1].startMs,
+                 next: segments[i + 1] };
+    return null;
+  }
+  /* Chart markers for a chained day: [tMs, label, color]. */
+  function chainMarkers(segments) {
+    var by = {};
+    (segments || []).forEach(function (sg) { by[sg.type] = sg; });
+    var out = [];
+    if (by.asia) {
+      out.push([by.asia.startMs, '08:00 台北', '#58a6ff']);
+      out.push([by.asia.startMs + 90 * 60e3, '09:30 陸股開盤', '#d29922']);
+      out.push([by.asia.endMs, '亞盤結束', '#8b949e']);
+    }
+    if (by.euro) {
+      out.push([by.euro.startMs, '歐盤 07:30', '#58a6ff']);
+      out.push([by.euro.startMs + 30 * 60e3, '08:00 London 開盤', '#d29922']);
+    }
+    if (by.overlap) {
+      out.push([by.overlap.startMs, '06:00 ET', '#58a6ff']);
+      out.push([by.overlap.startMs + 150 * 60e3, '08:30 數據', '#d29922']);
+      out.push([by.overlap.endMs, '09:30 美股開盤', '#f85149']);
+    }
+    return out;
   }
 
   /* v9 day-risk settings: daily stop / daily profit thresholds, each
@@ -107,7 +139,8 @@
     this.dayLossLimit = this.dayRisk.dayStopEnabled ? -this.dayRisk.dayStopUsd : null;
     this.dayProfitTarget = this.dayRisk.dayProfitEnabled ? this.dayRisk.dayProfitUsd : null;
     this.sessionEndMs = opts.sessionEndMs != null ? opts.sessionEndMs : 3.5 * 3600 * 1000;
-    this.sessionEndLabel = opts.sessionEndLabel || '11:00';
+    this.sessionEndLabel = opts.sessionEndLabel || '09:30';
+    this.segments = opts.segments || null; // v15 chained day segments
     this.orders = [];        // working entry orders
     this.position = null;    // {side:+1/-1, qty, entry, sl, tp, initialRiskUsd, entryTimeMs}
     this.realizedUsd = 0;
@@ -122,6 +155,7 @@
   }
 
   Sim.prototype.log = function (tMs, text) { this.events.push({ tMs: tMs, text: text }); };
+  Sim.prototype.segmentOf = function (tMs) { return segmentTypeAt(this.segments, tMs); };
 
   Sim.prototype.autoQty = function (stopDistancePts) {
     if (!stopDistancePts || stopDistancePts <= 0) return { qty: 1, riskUsd: 0, exceeds: false };
@@ -165,6 +199,7 @@
     this.position = {
       side: order.side, qty: order.qty, entry: fillPrice,
       sl: order.sl, tp: order.tp, entryTimeMs: tMs,
+      entrySegment: this.segmentOf(tMs),
       initialRiskUsd: riskPts * this.spec.dollarPerPt * order.qty
     };
     this.orders = [];
@@ -182,6 +217,7 @@
     var trade = {
       side: p.side, qty: p.qty, entry: p.entry, exit: fillPrice,
       entryTimeMs: p.entryTimeMs, exitTimeMs: tMs, pts: pts, usd: usd,
+      entrySegment: p.entrySegment || null, exitSegment: this.segmentOf(tMs),
       r: p.initialRiskUsd > 0 ? usd / p.initialRiskUsd : null, reason: reason
     };
     this.trades.push(trade);
@@ -260,12 +296,17 @@
              newlyLocked: !wasLocked && this.locked };
   };
 
-  /* Process one tick. tMs = ms from session start (per session type). */
-  Sim.prototype.onTick = function (tMs, price) {
+  /* Process one tick. tMs = ms from Asia start (chained day).
+     opts.gap = this is the first tick after a skipped gap (midday):
+     orders/position carried across the gap fill at THIS tick if the
+     gap jump crossed their price — limit/TP at the tick price (not
+     the stale order price), stop entry/SL at tick +/- slippage —
+     logged as 跳空成交. */
+  Sim.prototype.onTick = function (tMs, price, opts) {
+    var gap = !!(opts && opts.gap);
     this.lastPrice = price; this.lastTimeMs = tMs;
 
-    // auto-flat at session end (per session type: 11:00 London /
-    // 11:30 Taipei / 09:30 ET)
+    // auto-flat only at final segment end (09:30 ET US open)
     if (tMs >= this.sessionEndMs) {
       this.ended = true;
       if (this.position) this.flatten(this.sessionEndLabel + ' 自動平倉');
@@ -274,17 +315,19 @@
     }
     if (this.locked) return;
 
-    // working entry orders
+    // working entry orders (carry across segments/gap)
     if (!this.position && this.orders.length) {
       var o = this.orders[0];
       var fill = null, how = '';
       if (o.type === 'limit') {
         if ((o.side > 0 && price <= o.price) || (o.side < 0 && price >= o.price)) {
-          fill = o.price; how = '限價成交';
+          fill = gap ? price : o.price;
+          how = gap ? '跳空成交（午間空檔，限價以跳空後首 tick 計）' : '限價成交';
         }
       } else if (o.type === 'stop') {
         if ((o.side > 0 && price >= o.price) || (o.side < 0 && price <= o.price)) {
-          fill = price + o.side * this.spec.slippage; how = '觸價成交（含滑價）';
+          fill = price + o.side * this.spec.slippage;
+          how = gap ? '跳空成交（午間空檔，觸價含滑價）' : '觸價成交（含滑價）';
         }
       }
       if (fill != null) this.openPosition(o, fill, tMs, how);
@@ -294,9 +337,11 @@
     if (this.position) {
       var p = this.position;
       if (p.sl != null && ((p.side > 0 && price <= p.sl) || (p.side < 0 && price >= p.sl))) {
-        this.closePosition(price - p.side * this.spec.slippage, tMs, '停損');
+        this.closePosition(price - p.side * this.spec.slippage, tMs,
+          gap ? '停損（跳空成交）' : '停損');
       } else if (p.tp != null && ((p.side > 0 && price >= p.tp) || (p.side < 0 && price <= p.tp))) {
-        this.closePosition(p.tp, tMs, '停利');
+        this.closePosition(gap ? price : p.tp, tMs,
+          gap ? '停利（跳空成交）' : '停利');
       }
     }
 
@@ -307,7 +352,7 @@
      Replaces (cancels) any working order first; rejected while position open. */
   Sim.prototype.placeMarketBracket = function (side, qty, slPts, tpPts) {
     if (this.locked) return { ok: false, error: '當日已鎖定（' + this.lockReason + '）' };
-    if (this.ended) return { ok: false, error: '本場已結束（' + this.sessionEndLabel + '）' };
+    if (this.ended) return { ok: false, error: '本日已結束（' + this.sessionEndLabel + ' 美股開盤平倉）' };
     if (this.position) return { ok: false, error: '已有持倉，先全部出場再下新單' };
     if (this.lastPrice == null) return { ok: false, error: '尚無報價' };
     if (!(qty >= 1)) return { ok: false, error: '口數需 ≥ 1' };
@@ -334,7 +379,7 @@
   /* v3: enable/disable state for the big 買入/賣出/全部出場 buttons. */
   Sim.prototype.buttonState = function () {
     if (this.locked) return { canBuy: false, canSell: false, canFlatten: false, hint: '當日已鎖定停手（' + this.lockReason + '）' };
-    if (this.ended) return { canBuy: false, canSell: false, canFlatten: false, hint: '本場已結束（' + this.sessionEndLabel + '），可重跑或開新場' };
+    if (this.ended) return { canBuy: false, canSell: false, canFlatten: false, hint: '本日已結束（' + this.sessionEndLabel + ' 美股開盤平倉），可重跑或開新的一天' };
     if (this.lastPrice == null) return { canBuy: false, canSell: false, canFlatten: false, hint: '尚無報價' };
     if (this.position) return { canBuy: false, canSell: false, canFlatten: true, hint: '持倉中：買入/賣出停用（不加碼、不反手），要離場按「全部出場」；停損/停利線可直接拖曳' };
     if (this.orders.length) return { canBuy: true, canSell: true, canFlatten: true, hint: '有掛單中：按買入/賣出會先取消掛單再市價進場；「全部出場」只取消掛單' };
@@ -943,10 +988,9 @@
     squeeze: squeeze, smc: smc,
     parseSmcScopePref: parseSmcScopePref, smcScopeLabel: smcScopeLabel,
     smcScopeFilter: smcScopeFilter,
-    SESSION_TYPES: SESSION_TYPES, sessionTypeOf: sessionTypeOf,
-    parseSessionTypePref: parseSessionTypePref,
-    sessionTypeLabel: sessionTypeLabel,
-    filterSessionsByType: filterSessionsByType,
-    sessionMarkers: sessionMarkers
+    SESSION_TYPES: SESSION_TYPES, SEGMENT_ORDER: SEGMENT_ORDER,
+    sessionTypeOf: sessionTypeOf, sessionTypeLabel: sessionTypeLabel,
+    segmentAt: segmentAt, segmentTypeAt: segmentTypeAt,
+    gapAt: gapAt, chainMarkers: chainMarkers
   };
 });

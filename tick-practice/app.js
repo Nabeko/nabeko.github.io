@@ -1,30 +1,23 @@
 'use strict';
-/* Tick replay practice app v14 (v14 session types: euro 07:30-11:00 London / asia 08:00-11:30 Taipei / overlap 06:00-09:30 ET, selector persisted, markers/clock/auto-flat per type; v13 SMC display scope: default only the
-   most recent structure leg, selector 最近一段/最近三段/全部 persisted,
-   display-only filter; v11 SuperTrend+Squeeze, v12 SMC simplified: internal-5 BOS/CHoCH/OB/FVG, all blind-safe confirmed-only events, toggles default off persisted, indicators follow chart timeframe; v10 (H1 trend-state badge: last completed
-   H1 EMA20/50 regime up/range/down, updates only at H1 completions,
-   toggle persisted; v9 day stop / day profit adjustable and
-   independently cancellable, persisted, mid-session changes recompute
-   the lock immediately; v8 prior-day POC/VAH/VAL indicator lines:
-   prior US regular session 09:30-16:00 ET, Dukascopy CFD tick volume,
-   bin NQ 5pt/ES 1pt, display-only — never grabbable, never in auto-scale;
-   v7 drawing tools, lines in data coordinates;
-   v6 fix: drawings no longer pin the price auto-scale, TF switch resets
-   to a sensible span; v7 fix: drawn lines grabbable by direct drag in
-   ANY tool mode with 24px/28px touch targets — v6 only grabbed in
-   cursor mode at 14px, so right after drawing a drag just panned)
-   shown identically on M1/M5/M15/H1). Data: Dukascopy CFD bid ticks (not CME).
-   Tradovate-like: prior-days candles, click chart to place trigger order
+/* Tick replay practice app v15 (chained day: asia 08:00-11:30 Taipei ->
+   gap skipped -> euro 07:30-11:00 London -> overlap 06:00-09:30 ET,
+   one blind day, position/orders carry across segments and the gap,
+   gap-cross fills at first tick after gap, auto-flat 09:30 ET only;
+   no session-type selector. v13 SMC recent-segment scope; v11/v12
+   SuperTrend/Squeeze/SMC; v10 H1 trend badge; v9 adjustable day risk;
+   v8 prior-day POC; v5-v7 drawings in data coordinates).
+   Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '14';
-const DURATION_MS = 3.5 * 3600 * 1000;
+const VERSION = '15';
+let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
 let sim = null, playing = false, speed = 1;
 const TF_KEY = 'tickPracticeTf';
 let tfMin = [1,5,15,60].includes(+localStorage.getItem(TF_KEY)) ? +localStorage.getItem(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
+let gapFillPending = false, gapBannerUntilMs = -1;
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
 let crosshair = null; // {x,y}
@@ -52,22 +45,24 @@ let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
 let smcScope = TickEngine.parseSmcScopePref(localStorage.getItem(SMC_SCOPE_KEY));
 let indCache = { key:'', st:null, sq:null, smc:null };
-/* v14 session-type selector: 全部/歐盤/亞盤/歐美重疊, persisted */
-const SESSION_TYPE_KEY = 'tickPracticeSessionType';
-let sessionTypePref = TickEngine.parseSessionTypePref(localStorage.getItem(SESSION_TYPE_KEY));
-function curType() { return TickEngine.sessionTypeOf(session); }
-function curTypeCfg() { return TickEngine.SESSION_TYPES[curType()]; }
-function startMin() { return session && session.startMin != null ? session.startMin : curTypeCfg().startMin; }
-function updateSessionTypeUI() {
-  const sel = $('sessionTypeSel');
-  if (sel) sel.value = sessionTypePref;
-  const pool = TickEngine.filterSessionsByType(sessions, sessionTypePref);
-  const info = $('sessionTypeInfo');
-  if (info) info.textContent = sessions.length
-    ? `（${TickEngine.sessionTypeLabel(sessionTypePref)} ${pool.length}/${sessions.length} 場）` : '';
-  const badge = $('sessionWindow');
-  if (badge && session) badge.textContent =
-    `前 3 日 K 線 + ${curTypeCfg().window} 回放（盲測，日期隱藏）`;
+/* v15 chained day helpers (no session-type selector) */
+function segments() { return (session && session.segments) || []; }
+function curSegment() { return TickEngine.segmentAt(segments(), simNowMs); }
+function startMin() { return session && session.startMin != null ? session.startMin : 480; }
+function updateSegProgress() {
+  const cur = curSegment();
+  for (const t of TickEngine.SEGMENT_ORDER) {
+    const el = $('seg-' + t); if (!el) continue;
+    const seg = segments().find(x => x.type === t);
+    el.classList.toggle('current', !!cur && cur.type === t);
+    el.classList.toggle('done', !!seg && simNowMs >= seg.endMs);
+  }
+  const sc = $('segClock');
+  if (sc) sc.textContent = cur
+    ? `目前：${TickEngine.SESSION_TYPES[cur.type].label} · 台北 ${fmtClock(simNowMs)}`
+    : (simNowMs >= durationMs ? '本日結束（09:30 ET 美股開盤平倉）' : '');
+  const gb = $('gapBanner');
+  if (gb) gb.style.display = simNowMs < gapBannerUntilMs ? 'block' : 'none';
 }
 function indicators(cs) {
   const stepMs = tfMin*60000;
@@ -225,12 +220,9 @@ async function loadSessions() {
   sessions = j.sessions;
 }
 async function newSession(meta) {
-  if (!meta) {
-    const pool = TickEngine.filterSessionsByType(sessions, sessionTypePref);
-    meta = pool[Math.floor(Math.random() * pool.length)];
-  }
+  if (!meta) meta = sessions[Math.floor(Math.random() * sessions.length)];
   const r = await fetch(meta.file + '?v=' + VERSION); const j = await r.json();
-  session = j; ticks = decodeTicks(j.ticks);
+  session = j; ticks = decodeTicks(j.ticks); durationMs = j.durationMs;
   loadDrawingsFor(j.id); updateDrawHint();
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
   ctxDays = j.ctxDays || [];
@@ -238,20 +230,21 @@ async function newSession(meta) {
   const sl = j.symbol === 'NQ' ? 10 : 2.5;
   $('slPts').value = sl; $('tpPts').value = sl * 2;
   resetSim();
-  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· ${curTypeCfg().window} · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
-  updateSessionTypeUI();
+  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 亞盤→歐盤→歐美重疊 · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
   updateVpChips();
-  logLine(`新場次（${curTypeCfg().window}）：左邊是前幾日 K 線（可拖曳往回看），按播放開始。點圖表價格位置直接掛單，${curTypeCfg().endLabel} 自動平倉。`);
+  logLine('新的一天（亞盤→歐盤→歐美重疊串聯）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始。持倉與掛單跨時段保留，午間空檔跳過，最後 09:30 ET 美股開盤自動平倉。');
 }
 function resetSim() {
   sim = new TickEngine.Sim(session.symbol, {
     riskBudget: +$('riskBudget').value || 200,
     dayRisk,
-    sessionEndMs: DURATION_MS,
-    sessionEndLabel: curTypeCfg().endLabel
+    sessionEndMs: durationMs,
+    sessionEndLabel: '09:30',
+    segments: segments()
   });
   cursor = 0; simNowMs = 0; playing = false; $('btnPlay').textContent = '▶ 播放';
+  gapFillPending = false; gapBannerUntilMs = -1;
   $('log').innerHTML = ''; $('lockBanner').style.display = 'none';
   updateDayRiskUI();
   if (ticks.length) { sim.lastPrice = ticks[0][1]; sim.lastTimeMs = 0; }
@@ -260,10 +253,43 @@ function resetSim() {
   updateQtyInfo(); refresh();
 }
 function advanceTo(targetMs) {
-  targetMs = Math.min(targetMs, DURATION_MS);
+  targetMs = Math.min(targetMs, durationMs);
   const before = sim.events.length;
+  // v15 gap jump: replay clock never sits in the midday gap. Crossing
+  // asia end jumps straight to euro start (banner + log), preserving
+  // the overshoot so playback speed is unchanged; the first tick after
+  // the gap is flagged so carried orders/position fill as 跳空成交.
+  for (let guard = 0; guard < 4; guard++) {
+    // find a gap the clock is about to cross (target may land past the
+    // gap entirely, e.g. 逐 tick stepping to the first Euro tick)
+    let gap = null;
+    const segs = segments();
+    for (let i = 0; i + 1 < segs.length; i++) {
+      if (simNowMs < segs[i + 1].startMs && targetMs >= segs[i].endMs &&
+          segs[i + 1].startMs > segs[i].endMs) {
+        gap = { gapStartMs: segs[i].endMs, gapEndMs: segs[i + 1].startMs, next: segs[i + 1] };
+        break;
+      }
+    }
+    if (!gap) break;
+    const jumpTo = gap.gapEndMs + Math.max(0, targetMs - gap.gapStartMs);
+    // process ticks up to gap start first
+    while (cursor < ticks.length && ticks[cursor][0] <= gap.gapStartMs) {
+      sim.onTick(ticks[cursor][0], ticks[cursor][1]); cursor++;
+    }
+    simNowMs = gap.gapEndMs;
+    gapFillPending = true;
+    gapBannerUntilMs = gap.gapEndMs + 10 * 60e3;
+    const gb = $('gapBanner');
+    if (gb) gb.textContent = '⏭ 跳過午間空檔：亞盤結束 → 歐盤 07:30 London（持倉／掛單跨段保留，跳空穿價以歐盤首 tick 成交）';
+    logLine(`[${fmtClock(gap.gapEndMs)}] 跳過午間空檔，進入${TickEngine.SESSION_TYPES[gap.next.type].label}` +
+      (sim.position ? '（持倉跨段保留）' : sim.orders.length ? '（掛單跨段保留）' : ''));
+    targetMs = Math.min(jumpTo, durationMs);
+  }
   while (cursor < ticks.length && ticks[cursor][0] <= targetMs) {
-    sim.onTick(ticks[cursor][0], ticks[cursor][1]); cursor++;
+    sim.onTick(ticks[cursor][0], ticks[cursor][1], { gap: gapFillPending });
+    gapFillPending = false;
+    cursor++;
   }
   simNowMs = targetMs;
   if (follow) {
@@ -271,8 +297,8 @@ function advanceTo(targetMs) {
     view.tMax = Math.max(view.tMax, simNowMs + 15 * 60e3);
     view.tMin = view.tMax - span;
   }
-  if (targetMs >= DURATION_MS && cursor >= ticks.length) {
-    sim.onTick(DURATION_MS, ticks[ticks.length - 1][1]);
+  if (targetMs >= durationMs && cursor >= ticks.length) {
+    sim.onTick(durationMs, ticks[ticks.length - 1][1]);
     playing = false; $('btnPlay').textContent = '▶ 播放';
     finishSession();
   }
@@ -390,8 +416,17 @@ function draw() {
     ctx.beginPath(); ctx.moveTo(X(d.tMs), 0); ctx.lineTo(X(d.tMs), plotH); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = '#8b949e'; ctx.fillText(d.label, X(d.tMs) + 4, 14);
   }
-  // session markers per type (start / key event / auto-flat end)
-  const marks = TickEngine.sessionMarkers(curType());
+  // v15 gap shading (midday skipped interval: no candles, break shown)
+  const segs = segments();
+  for (let i = 0; i + 1 < segs.length; i++) {
+    const gx1 = X(segs[i].endMs), gx2 = X(segs[i + 1].startMs);
+    if (gx2 < 0 || gx1 > plotW || gx2 - gx1 < 2) continue;
+    ctx.fillStyle = 'rgba(210,153,34,0.08)';
+    ctx.fillRect(Math.max(0, gx1), 0, Math.min(plotW, gx2) - Math.max(0, gx1), plotH);
+    if (gx2 - gx1 > 70) { ctx.fillStyle = '#d29922'; ctx.fillText('午間空檔（跳過）', Math.max(0, gx1) + 4, 40); }
+  }
+  // chained-day segment markers
+  const marks = TickEngine.chainMarkers(segs);
   for (const [t, lab, col] of marks) {
     if (t < view.tMin || t > view.tMax) continue;
     ctx.strokeStyle = col; ctx.setLineDash([4, 4]);
@@ -636,7 +671,8 @@ function clickPlace(price) {
 /* ---------- UI refresh ---------- */
 function refresh() {
   draw();
-  $('clock').textContent = fmtClock(simNowMs);
+  $('clock').textContent = fmtClock(simNowMs) + ' 台北';
+  updateSegProgress();
   $('lastPrice').textContent = sim && sim.lastPrice != null ? sim.lastPrice.toFixed(2) : '—';
   const pnl = sim ? sim.dayPnlUsd() : 0;
   const el = $('dayPnl'); el.textContent = fmtUsd(pnl);
@@ -682,7 +718,7 @@ function finishSession() {
   const totalR = sim.trades.reduce((a, t) => a + (t.r || 0), 0);
   hist.push({
     at: new Date().toISOString(), symbol: session.symbol,
-    sessionType: curType(),
+    sessionType: 'chain',
     reveal: revealed ? atob(session.reveal) : null,
     trades: sim.trades, realizedUsd: sim.realizedUsd, totalR,
     drawings: JSON.parse(TickEngine.serializeDrawings(drawings)),
@@ -690,7 +726,7 @@ function finishSession() {
     locked: sim.locked, lockReason: sim.lockReason
   });
   localStorage.setItem(HIST_KEY, JSON.stringify(hist));
-  logLine(`本場結束：${sim.trades.length} 筆，${fmtUsd(sim.realizedUsd)}，${totalR >= 0 ? '+' : ''}${totalR.toFixed(2)}R`);
+  logLine(`本日結束：${sim.trades.length} 筆，${fmtUsd(sim.realizedUsd)}，${totalR >= 0 ? '+' : ''}${totalR.toFixed(2)}R`);
   renderHist();
 }
 function renderHist() {
@@ -699,8 +735,15 @@ function renderHist() {
   const wins = all.filter(t => t.usd > 0).length;
   const totUsd = hist.reduce((a, h) => a + h.realizedUsd, 0);
   const totR = hist.reduce((a, h) => a + h.totalR, 0);
+  const segStats = TickEngine.SEGMENT_ORDER.map(t => {
+    const ts = all.filter(x => x.entrySegment === t);
+    if (!ts.length) return null;
+    const u = ts.reduce((a, x) => a + x.usd, 0);
+    return `${TickEngine.SESSION_TYPES[t].label} ${ts.length}筆 ${fmtUsd(u)}`;
+  }).filter(Boolean).join(' · ');
   $('stats').textContent = hist.length
-    ? `${hist.length} 場 · ${all.length} 筆 · 勝率 ${all.length ? Math.round(wins / all.length * 100) : 0}% · 累計 ${fmtUsd(totUsd)} · ${totR >= 0 ? '+' : ''}${totR.toFixed(2)}R`
+    ? `${hist.length} 場/日 · ${all.length} 筆 · 勝率 ${all.length ? Math.round(wins / all.length * 100) : 0}% · 累計 ${fmtUsd(totUsd)} · ${totR >= 0 ? '+' : ''}${totR.toFixed(2)}R` +
+      (segStats ? `（進場時段：${segStats}）` : '')
     : '尚無紀錄';
   $('histTable').querySelector('tbody').innerHTML = hist.slice(-8).reverse().map(h =>
     `<tr><td>${h.symbol} ${TickEngine.sessionTypeLabel(TickEngine.sessionTypeOf(h))}${h.reveal ? ' ' + h.reveal.split(' ')[1] : '（盲測）'}</td><td>${h.trades.length}</td>` +
@@ -726,7 +769,7 @@ function jumpToNow() {
 /* ---------- events ---------- */
 function bind() {
   $('btnPlay').onclick = () => {
-    if (simNowMs >= DURATION_MS) { resetSim(); sessionSaved = false; }
+    if (simNowMs >= durationMs) { resetSim(); sessionSaved = false; }
     playing = !playing; $('btnPlay').textContent = playing ? '⏸ 暫停' : '▶ 播放';
   };
   document.querySelectorAll('.spd').forEach(b => b.onclick = () => {
@@ -762,20 +805,13 @@ function bind() {
   };
   $('btnClearDrawings').onclick = () => {
     if (!drawings.length) return;
-    if (!confirm(`確定清除本場全部 ${drawings.length} 條畫線？`)) return;
+    if (!confirm(`確定清除本日全部 ${drawings.length} 條畫線？`)) return;
     drawings = []; selectedDrawingId = null; pendingTrend = null;
     saveDrawings(); updateDrawHint(); logLine('已清除全部畫線'); draw();
   };
   updateDrawHint();
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
-  updateSessionTypeUI();
-  $('sessionTypeSel').onchange = () => {
-    sessionTypePref = TickEngine.parseSessionTypePref($('sessionTypeSel').value);
-    localStorage.setItem(SESSION_TYPE_KEY, sessionTypePref);
-    updateSessionTypeUI();
-    logLine(`時段選擇：${TickEngine.sessionTypeLabel(sessionTypePref)}（按「新隨機場次」從此時段抽）`);
-  };
   $('btnNew').onclick = () => newSession();
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
@@ -880,8 +916,7 @@ function bind() {
     const payload = JSON.stringify({
       history: loadHist(),
       drawingsBySession: loadAllDrawings(),
-      dayRiskSettings: { ...dayRisk },
-      sessionTypePref
+      dayRiskSettings: { ...dayRisk }
     }, null, 1);
     const blob = new Blob([payload], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
