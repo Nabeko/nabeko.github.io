@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v21 (right-click / tap / long-press chart
+/* Tick replay practice app v22 (trade lines decluttered: connector +
+   buy/sell markers only, PnL/R info in hover/tap tooltip; v21
+   right-click / tap / long-press chart
    opens buy/sell order menu at clicked price — direction chosen every
    time, never silently long; v20 Tradovate-style trade execution lines:
    green=profit / red=loss connector from entry to exit point with
@@ -18,7 +20,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '21';
+const VERSION = '22';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -29,6 +31,10 @@ const TF_KEY = 'tickPracticeTf';
 let tfMin = [1,5,15,60].includes(+storageGet(TF_KEY)) ? +storageGet(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, revealed = false, sessionSaved = false;
 let orderMenu = null; // {price} frozen at open (v21 buy/sell menu)
+/* v22 trade-line tooltip: {key, x, y, pinned, tMs, price} — hover
+   (desktop, follows cursor) or tap-pinned (mobile, anchored in data
+   coords so it follows the segment). Info lives here, not on chart. */
+let tradeTip = null;
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
 let crosshair = null; // {x,y}
@@ -259,6 +265,70 @@ function fmtClock(ms) {
 }
 function fmtUsd(v) { return (v < 0 ? '-US$' : 'US$') + Math.abs(v).toFixed(0); }
 function fmtSignedUsd(v) { return (v >= 0 ? '+' : '-') + 'US$' + Math.abs(v).toFixed(0); }
+function fmtSignedUsd2(v) { return (v >= 0 ? '+' : '-') + 'US$' + Math.abs(v).toFixed(2); }
+
+/* ---------- v22 trade-line tooltip (hover / tap, info off-chart) ---------- */
+function tradeSegKey(s) { return (s.open ? 'o' : 'c') + s.t1 + ':' + s.p1 + ':' + (s.open ? '' : s.t2); }
+function currentTradeSegs() {
+  if (!showTradeLines || !sim) return [];
+  return TickEngine.tradeLineSegments(
+    sim.trades, sim.position, sim.lastPrice, simNowMs, sim.spec.dollarPerPt);
+}
+function tradeTipText(s) {
+  const side = s.side > 0 ? '多' : '空';
+  if (s.open)
+    return `${side} ×${s.qty} 進場 ${s.p1.toFixed(2)}　浮動 ${fmtSignedUsd2(s.usd)}`;
+  return `${side} ×${s.qty} ${s.p1.toFixed(2)} → ${s.p2.toFixed(2)}　${fmtSignedUsd2(s.usd)}` +
+    (s.r != null ? ' ' + (s.r >= 0 ? '+' : '') + s.r.toFixed(2) + 'R'
+                 : ' ' + (s.pts >= 0 ? '+' : '') + s.pts.toFixed(2) + 'pt');
+}
+function hideTradeTip() {
+  tradeTip = null;
+  const el = $('tradeTip'); if (el) el.style.display = 'none';
+}
+/* Nearest trade segment within tolPx of chart point p, or null.
+   Endpoints are the buy/sell markers, so segment distance covers
+   marker hits too. Uses the transform from the latest draw(). */
+function tradeLineHit(p, tolPx) {
+  if (!view.X || !view.Y || p.x > view.plotW || p.y > view.plotH) return null;
+  let best = null;
+  for (const s of currentTradeSegs()) {
+    const x1 = view.X(s.t1), y1 = view.Y(s.p1), x2 = view.X(s.t2), y2 = view.Y(s.p2);
+    const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
+    const u = len2 ? Math.max(0, Math.min(1, ((p.x - x1) * dx + (p.y - y1) * dy) / len2)) : 0;
+    const nx = x1 + u * dx, ny = y1 + u * dy;
+    const d = Math.hypot(p.x - nx, p.y - ny);
+    if (d <= tolPx && (!best || d < best.d)) best = { seg: s, d, nx, ny };
+  }
+  return best;
+}
+function showTradeTip(hit, p, pinned) {
+  tradeTip = { key: tradeSegKey(hit.seg), x: p.x, y: p.y, pinned: !!pinned,
+    tMs: view.tMin + hit.nx / view.plotW * (view.tMax - view.tMin),
+    price: priceAtY(hit.ny) };
+  draw(); // syncTradeTip positions/fills the overlay + highlights segment
+}
+/* Called from draw() with the segments just rendered: keep tooltip
+   content live (open-position PnL) and anchored; hide if its segment
+   is gone (toggle off / restart / position closed into a trade). */
+function syncTradeTip(segs) {
+  const el = $('tradeTip'); if (!el) return;
+  if (!tradeTip) { el.style.display = 'none'; return; }
+  const s = segs.find(x => tradeSegKey(x) === tradeTip.key);
+  if (!s) { hideTradeTip(); return; }
+  el.textContent = tradeTipText(s);
+  el.style.borderColor = s.color;
+  const cv = $('chart');
+  const wrapW = cv.clientWidth || 390, wrapH = cv.clientHeight || 420;
+  const tw = el.offsetWidth || Math.min(300, el.textContent.length * 8 + 20);
+  const th = el.offsetHeight || 34;
+  let ax = tradeTip.x, ay = tradeTip.y;
+  if (tradeTip.pinned && view.X && view.Y) { ax = view.X(tradeTip.tMs); ay = view.Y(tradeTip.price); }
+  el.style.left = Math.max(8, Math.min(ax + 12, wrapW - tw - 8)) + 'px';
+  el.style.top = (ay - th - 12 >= 8 ? ay - th - 12
+    : Math.min(ay + 16, wrapH - th - 8)) + 'px';
+  el.style.display = 'block';
+}
 
 /* v17: loading must never fail silently (stuck 載入中…). Stage is shown in
    the badge, fetches bypass cache and auto-retry once with a cache-bust
@@ -312,7 +382,7 @@ async function newSession(meta) {
   logLine('新的一天（亞盤→歐盤→歐美重疊串聯，全天連續）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始，中午不中斷一路到最後 09:30 ET 美股開盤自動平倉。持倉與掛單跨時段保留。');
 }
 function resetSim() {
-  closeOrderMenu();
+  closeOrderMenu(); hideTradeTip();
   sim = new TickEngine.Sim(session.symbol, {
     riskBudget: +$('riskBudget').value || 200,
     dayRisk,
@@ -684,69 +754,45 @@ function draw() {
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(crosshair.x, crosshair.y); ctx.stroke(); ctx.setLineDash([]);
     }
   }
-  // v20 成交線 Tradovate-style trade execution lines: connector from
-  // entry point to exit point (green profit / red loss / gray flat),
-  // 買/賣 triangle markers at both ends, PnL label near exit; open
-  // position = dashed connector entry -> current price/time colored
-  // by unrealized PnL. Data coordinates (same at every TF), clipped to
-  // plot, excluded from y auto-scale, never grabbable (not passed to
-  // pickGrabTarget); drawn above candles/indicators/drawings, below
-  // last-price and order lines/labels.
-  if (showTradeLines && sim) {
-    const segs = TickEngine.tradeLineSegments(
-      sim.trades, sim.position, sim.lastPrice, simNowMs, sim.spec.dollarPerPt);
-    const marker = (x, y, buy, col) => {
-      if (x < -8 || x > plotW + 8 || y < -8 || y > plotH + 8) return;
-      ctx.fillStyle = col; ctx.strokeStyle = '#0d1117'; ctx.lineWidth = 1;
-      ctx.beginPath();
-      if (buy) { ctx.moveTo(x, y - 7); ctx.lineTo(x - 6, y + 5); ctx.lineTo(x + 6, y + 5); }
-      else { ctx.moveTo(x, y + 7); ctx.lineTo(x - 6, y - 5); ctx.lineTo(x + 6, y - 5); }
-      ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.font = 'bold 10px sans-serif'; ctx.fillStyle = col;
-      ctx.fillText(buy ? '買' : '賣', x + 8, y + 3);
-      ctx.font = '11px sans-serif';
-    };
-    const pnlLabs = [];
-    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
-    for (const s of segs) {
-      const x1 = X(s.t1), y1 = Y(s.p1), x2 = X(s.t2), y2 = Y(s.p2);
-      if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
-      ctx.strokeStyle = s.color; ctx.lineWidth = 2;
-      ctx.setLineDash(s.open ? [6, 4] : []);
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      ctx.setLineDash([]); ctx.lineWidth = 1;
-      // entry marker direction = trade side (long 買 / short 賣);
-      // exit marker is the opposite side (closed trades only — the
-      // open segment's far end is the live price, no exit yet)
-      marker(x1, y1, s.side > 0, s.color);
-      if (!s.open) marker(x2, y2, s.side < 0, s.color);
-      if (x2 >= -30 && x2 <= plotW + 30 && y2 >= -20 && y2 <= plotH + 20) {
-        const txt = fmtSignedUsd(s.usd) +
-          (s.r != null ? ' ' + (s.r >= 0 ? '+' : '') + s.r.toFixed(2) + 'R'
-                       : ' ' + (s.pts >= 0 ? '+' : '') + s.pts.toFixed(2) + 'pt');
-        pnlLabs.push({ txt, col: s.color, x: x2, y: y2 });
+  // v20 成交線 Tradovate-style trade execution lines, v22 decluttered:
+  // ONLY the connector (green profit / red loss / gray flat; open
+  // position dashed entry -> current price/time, colored by unrealized
+  // PnL) + small buy/sell triangle markers — no permanent text on the
+  // chart (PnL/R labels and 買/賣 glyphs removed, they covered
+  // candles). Info shows in the hover/tap tooltip (syncTradeTip).
+  // Data coordinates (same at every TF), clipped to plot, excluded
+  // from y auto-scale, never grabbable (not passed to pickGrabTarget);
+  // drawn above candles/indicators/drawings, below last-price and
+  // order lines/labels. Hovered/tapped segment is drawn thicker.
+  {
+    const segs = currentTradeSegs();
+    if (segs.length) {
+      const marker = (x, y, buy, col) => {
+        if (x < -8 || x > plotW + 8 || y < -8 || y > plotH + 8) return;
+        ctx.fillStyle = col; ctx.strokeStyle = '#0d1117'; ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (buy) { ctx.moveTo(x, y - 6); ctx.lineTo(x - 5, y + 4); ctx.lineTo(x + 5, y + 4); }
+        else { ctx.moveTo(x, y + 6); ctx.lineTo(x - 5, y - 4); ctx.lineTo(x + 5, y - 4); }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      };
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
+      for (const s of segs) {
+        const x1 = X(s.t1), y1 = Y(s.p1), x2 = X(s.t2), y2 = Y(s.p2);
+        if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = tradeTip && tradeTip.key === tradeSegKey(s) ? 3.5 : 2;
+        ctx.setLineDash(s.open ? [6, 4] : []);
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+        ctx.setLineDash([]); ctx.lineWidth = 1;
+        // entry marker direction = trade side (long 買 / short 賣);
+        // exit marker is the opposite side (closed trades only — the
+        // open segment's far end is the live price, no exit yet)
+        marker(x1, y1, s.side > 0, s.color);
+        if (!s.open) marker(x2, y2, s.side < 0, s.color);
       }
+      ctx.restore();
     }
-    ctx.restore();
-    // PnL labels near exit/current point, de-overlapped vertically
-    ctx.font = 'bold 11px sans-serif';
-    for (const L of pnlLabs) {
-      L.tw = ctx.measureText(L.txt).width + 12;
-      L.lx = Math.max(2, Math.min(plotW - L.tw - 2, L.x + 14));
-      L.ly = Math.max(10, Math.min(plotH - 10, L.y - 14));
-    }
-    pnlLabs.sort((a, b) => a.ly - b.ly);
-    for (let i = 1; i < pnlLabs.length; i++)
-      if (pnlLabs[i].ly - pnlLabs[i - 1].ly < 19) pnlLabs[i].ly = pnlLabs[i - 1].ly + 19;
-    for (let i = pnlLabs.length - 2; i >= 0; i--)
-      if (pnlLabs[i + 1].ly - pnlLabs[i].ly < 19) pnlLabs[i].ly = pnlLabs[i + 1].ly - 19;
-    for (const L of pnlLabs) {
-      ctx.fillStyle = '#161b22';
-      ctx.beginPath(); ctx.roundRect(L.lx, L.ly - 9, L.tw, 18, 4); ctx.fill();
-      ctx.strokeStyle = L.col; ctx.stroke();
-      ctx.fillStyle = L.col; ctx.fillText(L.txt, L.lx + 6, L.ly + 4);
-    }
-    ctx.font = '11px sans-serif';
+    syncTradeTip(segs);
   }
   // last price line + tag
   if (sim && sim.lastPrice != null) {
@@ -838,6 +884,7 @@ function closeOrderMenu() {
    frozen price is the order price even if replay keeps running. */
 function openOrderMenu(p) {
   const m = $('orderMenu'); if (!m || !sim) return;
+  hideTradeTip();
   const price = priceAtY(p.y);
   orderMenu = { price };
   const last = sim.lastPrice;
@@ -999,7 +1046,7 @@ function bind() {
     updateIndUI(); draw();
   });
   const setTool = t => {
-    tool = t; pendingTrend = null; closeOrderMenu();
+    tool = t; pendingTrend = null; closeOrderMenu(); hideTradeTip();
     document.querySelectorAll('.tool').forEach(x => x.classList.toggle('active', x.dataset.tool === t));
     updateDrawHint(); draw();
   };
@@ -1034,6 +1081,7 @@ function bind() {
   indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
   $('chipTradeLines').onclick = () => {
     showTradeLines = !showTradeLines;
+    if (!showTradeLines) hideTradeTip();
     try { localStorage.setItem(TRADE_LINE_KEY, showTradeLines ? '1' : '0'); } catch {}
     updateIndUI(); draw();
   };
@@ -1158,6 +1206,13 @@ function bind() {
       }
     } else {
       selectedDrawingId = null; updateDrawHint();
+      // v22: tap on/near a trade line or marker shows its info tooltip
+      // instead of the order menu (order/drawing-line grabs already
+      // took priority in pointerdown, so drags are unaffected);
+      // tap elsewhere hides the tooltip and opens the menu as before
+      const hit = tradeLineHit(p, 16);
+      if (hit) { showTradeTip(hit, p, true); return; }
+      hideTradeTip();
       openOrderMenu(p); // v21: choose 買入/賣出 every time, never silently long
     }
   };
@@ -1179,6 +1234,7 @@ function bind() {
     if (e.button === 2) return; // right-click handled by contextmenu
     const p = posOf(e);
     if (orderMenu) { closeOrderMenu(); return; } // tap outside closes, consumed
+    hideTradeTip(); // drag/pan/pinch starts clean; tap-on-line re-shows on release
     pointers.set(e.pointerId, p);
     cv.setPointerCapture(e.pointerId);
     if (pointers.size === 2) {
@@ -1230,7 +1286,19 @@ function bind() {
     const p = posOf(e);
     crosshair = p;
     if (pointers.has(e.pointerId)) pointers.set(e.pointerId, p);
-    if (!gesture) { draw(); return; }
+    if (!gesture) {
+      // v22 hover: desktop pointer (no buttons) near a trade segment
+      // or marker shows its tooltip + highlights it; moving away hides
+      if (tool === 'cursor' && !orderMenu && !e.buttons && e.pointerType !== 'touch') {
+        const hit = tradeLineHit(p, 8);
+        if (hit) {
+          tradeTip = { key: tradeSegKey(hit.seg), x: p.x, y: p.y, pinned: false,
+            tMs: view.tMin + hit.nx / view.plotW * (view.tMax - view.tMin),
+            price: priceAtY(hit.ny) };
+        } else if (tradeTip) hideTradeTip();
+      }
+      draw(); return;
+    }
     if (gesture.kind === 'pinch' && pointers.size === 2) {
       const [a, b] = [...pointers.values()];
       const dist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -1309,7 +1377,12 @@ function bind() {
   };
   cv.addEventListener('pointerup', endPointer);
   cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); if (gesture && gesture.longPressTimer) clearTimeout(gesture.longPressTimer); settleDrawingGesture(); if (!pointers.size) { gesture = null; dragFreeze = null; } draw(); });
-  cv.addEventListener('pointerleave', () => { crosshair = null; draw(); });
+  cv.addEventListener('pointerleave', e => {
+    crosshair = null;
+    // touch fires leave after tap-up: keep the tap-pinned tooltip
+    if (!(tradeTip && tradeTip.pinned && e && e.pointerType === 'touch')) hideTradeTip();
+    draw();
+  });
   cv.addEventListener('wheel', e => {
     e.preventDefault();
     const p = posOf(e);
@@ -1331,7 +1404,7 @@ function bind() {
       drawings = drawings.filter(x => x.id !== selectedDrawingId);
       selectedDrawingId = null; saveDrawings(); updateDrawHint(); draw();
     }
-    if (e.key === 'Escape') { if (orderMenu) closeOrderMenu(); else setTool('cursor'); }
+    if (e.key === 'Escape') { if (orderMenu) closeOrderMenu(); else if (tradeTip) { hideTradeTip(); draw(); } else setTool('cursor'); }
   });
 }
 
