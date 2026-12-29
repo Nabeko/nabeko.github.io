@@ -13,7 +13,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '18';
+const VERSION = '19';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -28,6 +28,15 @@ let follow = true;
 let crosshair = null; // {x,y}
 const pointers = new Map();
 let gesture = null; // {kind:'line'|'pan'|'pinch'|'drawing', ...}
+/* v19 drag feel: while a line/drawing drag is active the y-scale is
+   frozen (dragFreeze, expand-only if the line is pulled past the plot
+   edge) and the finger->price mapping uses the scale captured at grab
+   (gesture.scale0) with the grab offset preserved. Before, draw()
+   auto-rescaled including the dragged line on every pointermove, so
+   the price under the finger kept changing (line raced/stall­ed, felt
+   like the drag broke after a short pull) and the line snapped to the
+   finger on first move. */
+let dragFreeze = null; // {pMin,pMax} display range during line/drawing drag
 /* v5 drawings: data coordinates (tMs rel. 07:30 + price), per-session
    localStorage, rendered identically at every timeframe. */
 let tool = 'cursor'; // 'cursor' | 'hline' | 'trend'
@@ -411,7 +420,8 @@ function draw() {
   if (sim && sim.lastPrice != null) extra.push(sim.lastPrice);
   const range = TickEngine.priceRangeForView(cs, view, tfMin, extra);
   let pMin, pMax;
-  if (range) { pMin = range.pMin; pMax = range.pMax; }
+  if (dragFreeze) { pMin = dragFreeze.pMin; pMax = dragFreeze.pMax; }
+  else if (range) { pMin = range.pMin; pMax = range.pMax; }
   else { pMin = (ticks[0] ? ticks[0][1] : 0) - 10; pMax = pMin + 20; }
   view.pMin = pMin; view.pMax = pMax; view.plotW = plotW; view.plotH = plotH;
   const X = t => (t - view.tMin) / (view.tMax - view.tMin) * plotW;
@@ -677,11 +687,13 @@ function draw() {
   for (const L of lines) {
     const y = Y(L.price);
     if (y < -20 || y > plotH + 20) continue;
-    ctx.strokeStyle = L.color; ctx.lineWidth = 1.8;
+    const dragged = gesture && gesture.kind === 'line' && gesture.line.kind === L.kind;
+    ctx.font = dragged ? 'bold 13px sans-serif' : 'bold 11.5px sans-serif';
+    ctx.strokeStyle = L.color; ctx.lineWidth = dragged ? 3.5 : 1.8;
     ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke(); ctx.lineWidth = 1;
     const tw = ctx.measureText(L.label).width + 12;
     ctx.fillStyle = L.color;
-    ctx.beginPath(); ctx.roundRect(Math.max(2, plotW - tw - 4), y - 10, tw, 20, 4); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(Math.max(2, plotW - tw - 4), y - (dragged ? 12 : 10), tw, dragged ? 24 : 20, 4); ctx.fill();
     ctx.fillStyle = '#0d1117';
     ctx.fillText(L.label, Math.max(8, plotW - tw + 2), y + 4);
     // drag handle grip on left
@@ -1049,7 +1061,7 @@ function bind() {
     pointers.set(e.pointerId, p);
     cv.setPointerCapture(e.pointerId);
     if (pointers.size === 2) {
-      settleDrawingGesture();
+      settleDrawingGesture(); dragFreeze = null;
       const [a, b] = [...pointers.values()];
       gesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), span: view.tMax - view.tMin, midT: view.tMin + ((a.x + b.x) / 2) / view.plotW * (view.tMax - view.tMin) };
       return;
@@ -1061,8 +1073,11 @@ function bind() {
        drag falls back to the tap action on release. */
     const grab = TickEngine.pickGrabTarget(drawings, orderLines(), view, p.x, p.y);
     if (grab && grab.kind === 'order') {
-      gesture = { kind: 'line', line: grab.line, moved: false };
-      return;
+      gesture = { kind: 'line', line: grab.line, moved: false,
+        offsetPx: view.Y(grab.line.price) - p.y,
+        scale0: { pMin: view.pMin, pMax: view.pMax, plotH: view.plotH } };
+      dragFreeze = { pMin: view.pMin, pMax: view.pMax };
+      draw(); return;
     }
     if (grab && grab.kind === 'drawing') {
       const hit = drawings.find(d => d.id === grab.id);
@@ -1070,8 +1085,11 @@ function bind() {
       gesture = {
         kind: 'drawing', id: hit.id, endpoint: grab.endpoint, moved: false,
         startX: p.x, startY: p.y, startT: timeAtX(p.x), startP: priceAtY(p.y),
+        scale0: { pMin: view.pMin, pMax: view.pMax, plotH: view.plotH },
+        spanMs: view.tMax - view.tMin,
         orig: JSON.parse(JSON.stringify(hit))
       };
+      dragFreeze = { pMin: view.pMin, pMax: view.pMax };
       draw(); return;
     }
     gesture = { kind: 'pan', startX: p.x, startY: p.y, tMin: view.tMin, tMax: view.tMax, moved: false };
@@ -1093,17 +1111,29 @@ function bind() {
     }
     if (gesture.kind === 'line') {
       gesture.moved = true;
-      const price = priceAtY(p.y);
-      if (gesture.line.kind === 'order') sim.modifyOrderPrice(sim.orders[0].id, price);
+      const s0 = gesture.scale0, targetY = p.y + gesture.offsetPx;
+      const raw = s0.pMin + (s0.plotH - targetY) / s0.plotH * (s0.pMax - s0.pMin);
+      const price = Math.round(raw / 0.25) * 0.25;
+      if (gesture.line.kind === 'order') { if (sim.orders[0]) sim.modifyOrderPrice(sim.orders[0].id, price); }
       else sim.modifyBracket(gesture.line.kind, price);
+      // pulled past the plot edge: expand the frozen display range just
+      // enough to keep the line visible (mapping above stays on scale0,
+      // so reversing resumes 1:1 without re-grabbing)
+      if (dragFreeze && price > 0) {
+        const margin = (dragFreeze.pMax - dragFreeze.pMin) * 0.04;
+        if (price > dragFreeze.pMax - margin) dragFreeze.pMax = price + margin;
+        if (price < dragFreeze.pMin + margin) dragFreeze.pMin = price - margin;
+      }
       refresh(); return;
     }
     if (gesture.kind === 'drawing') {
       const d = drawings.find(x => x.id === gesture.id);
       if (d) {
         if (Math.hypot(p.x - gesture.startX, p.y - gesture.startY) > 6) gesture.moved = true;
-        Object.assign(d, TickEngine.applyDrawingDrag(gesture.orig, gesture.endpoint,
-          timeAtX(p.x) - gesture.startT, priceAtY(p.y) - gesture.startP));
+        const s0 = gesture.scale0;
+        const dtMs = Math.round((p.x - gesture.startX) / view.plotW * gesture.spanMs / 60000) * 60000;
+        const dp = -(p.y - gesture.startY) / s0.plotH * (s0.pMax - s0.pMin);
+        Object.assign(d, TickEngine.applyDrawingDrag(gesture.orig, gesture.endpoint, dtMs, dp));
       }
       draw(); return;
     }
@@ -1139,10 +1169,10 @@ function bind() {
       }
     }
     if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) tapAction(p);
-    if (pointers.size === 0) gesture = null;
+    if (pointers.size === 0) { gesture = null; if (dragFreeze) { dragFreeze = null; refresh(); } }
   };
   cv.addEventListener('pointerup', endPointer);
-  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); settleDrawingGesture(); if (!pointers.size) gesture = null; draw(); });
+  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); settleDrawingGesture(); if (!pointers.size) { gesture = null; dragFreeze = null; } draw(); });
   cv.addEventListener('pointerleave', () => { crosshair = null; draw(); });
   cv.addEventListener('wheel', e => {
     e.preventDefault();
