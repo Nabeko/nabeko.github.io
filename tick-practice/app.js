@@ -1,5 +1,6 @@
 'use strict';
-/* Tick replay practice app v22 (trade lines decluttered: connector +
+/* Tick replay practice app v23 (session VWAP toggle, tick-count
+   weighted, anchored 08:00 Taipei, no look-ahead; v22 trade lines decluttered: connector +
    buy/sell markers only, PnL/R info in hover/tap tooltip; v21
    right-click / tap / long-press chart
    opens buy/sell order menu at clicked price — direction chosen every
@@ -20,7 +21,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '22';
+const VERSION = '23';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -69,6 +70,11 @@ let showSMC = TickEngine.parseBoolPref(storageGet(SMC_KEY), false);
 /* v18 均線三刀流 MA20/60/240: default off, persisted, follows chart TF */
 const MA_KEY = 'tickPracticeShowMaTriple';
 let showMA = TickEngine.parseBoolPref(storageGet(MA_KEY), false);
+/* v23 session VWAP: default off, persisted; prefix sums per session */
+const VWAP_KEY = 'tickPracticeShowVwap';
+let showVWAP = TickEngine.parseBoolPref(storageGet(VWAP_KEY), false);
+let vwapPref = null; // Float64Array prefix sums of tick prices
+const VWAP_COLOR = '#c792ea';
 /* v20 成交線 (trade execution lines): default ON, persisted */
 const TRADE_LINE_KEY = 'tickPracticeShowTradeLines';
 let showTradeLines = TickEngine.parseBoolPref(storageGet(TRADE_LINE_KEY), true);
@@ -124,23 +130,26 @@ function indicators(cs) {
 }
 function tfLabel(){ return tfMin>=60?'H1':'M'+tfMin; }
 function updateIndUI(cs) {
-  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA],['chipTradeLines',showTradeLines]]) {
+  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA],['chipVWAP',showVWAP],['chipTradeLines',showTradeLines]]) {
     const el=$(id); if(el) el.classList.toggle('active',on);
   }
   const scopeSel = $('smcScope');
   if (scopeSel) { scopeSel.value = smcScope; scopeSel.disabled = !showSMC; }
   const el=$('indInfo'); if(!el) return;
-  if(!showST && !showSQ && !showSMC && !showMA){ el.textContent=''; return; }
-  const ind = indicators(cs || allCandles()), parts=[tfLabel()];
-  if(ind.ma){ const c=ind.ma.confirmed;
+  if(!showST && !showSQ && !showSMC && !showMA && !showVWAP){ el.textContent=''; return; }
+  const ind = (showST||showSQ||showSMC||showMA) ? indicators(cs || allCandles()) : null;
+  const parts=[tfLabel()];
+  if(showVWAP) parts.push(TickEngine.vwapStatusText(
+    TickEngine.vwapStatus(vwapPref, ticks, cursor, simNowMs, sim ? sim.lastPrice : null)));
+  if(ind && ind.ma){ const c=ind.ma.confirmed;
     const v=(x)=>x==null?'暖機中':x.toFixed(2);
     parts.push(c?`三刀流 ${TickEngine.maAlignmentLabel(ind.ma.alignment)}・MA20 ${v(c.ma20)}・MA60 ${v(c.ma60)}・MA240 ${v(c.ma240)}`+
       (ind.ma.warmup240>0?`（MA240 還差 ${ind.ma.warmup240} 根）`:''):'三刀流 暖機中'); }
-  if(ind.st){ const c=ind.st.confirmed;
+  if(ind && ind.st){ const c=ind.st.confirmed;
     parts.push(c?`SuperTrend ${c.dir>0?'多頭':'空頭'}・線 ${c.value.toFixed(2)}・距現價 ${Math.abs((sim?sim.lastPrice:c.value)-c.value).toFixed(2)}pt`:'SuperTrend 暖機中'); }
-  if(ind.sq){ const c=ind.sq.confirmed;
+  if(ind && ind.sq){ const c=ind.sq.confirmed;
     parts.push(c?(ind.sq.released?'Squeeze 剛釋放':c.squeezeOn?'Squeeze 壓縮中':'Squeeze 未壓縮')+`・動能${c.mom==null?'暖機中':(c.mom>=0?'向上':'向下')}`:'Squeeze 暖機中'); }
-  if(ind.smc){ const m=ind.smc;
+  if(ind && ind.smc){ const m=ind.smc;
     const live=m.zones.filter(z=>z.invalidT==null);
     const near=live.length&&sim&&sim.lastPrice!=null?live.reduce((a,z)=>{
       const d=sim.lastPrice>z.top?sim.lastPrice-z.top:sim.lastPrice<z.bottom?z.bottom-sim.lastPrice:0;
@@ -368,6 +377,7 @@ async function newSession(meta) {
   const j = await fetchJson(meta.file + '?v=' + VERSION);
   if (!j || !j.ticks || !j.symbol) throw new Error('當日資料格式不正確');
   session = j; ticks = decodeTicks(j.ticks); durationMs = j.durationMs;
+  vwapPref = TickEngine.vwapPrefix(ticks); // once per load, O(1) queries
   loadDrawingsFor(j.id); updateDrawHint();
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
   ctxDays = j.ctxDays || [];
@@ -628,6 +638,35 @@ function draw() {
         ctx.fillStyle = L.col; ctx.fillText(L.arrow + L.text, plotW - tw + 4, L.y + 4);
       }
       ctx.font = '11px sans-serif';
+    }
+  }
+  // v23 session VWAP: anchored t=0 (08:00 Taipei), tick-count weighted,
+  // only ticks already replayed (future part never drawn), same line at
+  // every TF, excluded from y auto-scale, clipped, right-edge label
+  // with ▲▼ when off-screen. Downsampled to the visible window.
+  if (showVWAP && vwapPref) {
+    const pts = TickEngine.vwapSeries(vwapPref, ticks, cursor, simNowMs,
+      view.tMin, view.tMax, Math.max(50, Math.floor(plotW / 2)));
+    if (pts.length) {
+      ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
+      ctx.strokeStyle = VWAP_COLOR; ctx.lineWidth = 2.2; ctx.setLineDash([]);
+      ctx.beginPath();
+      pts.forEach(([t, v], i) => i ? ctx.lineTo(X(t), Y(v)) : ctx.moveTo(X(t), Y(v)));
+      ctx.stroke(); ctx.restore(); ctx.lineWidth = 1;
+      const cur = TickEngine.vwapAt(vwapPref, ticks, cursor, simNowMs);
+      if (cur != null) {
+        const y = Y(cur);
+        const arrow = y < 10 ? '▲' : y > plotH - 10 ? '▼' : '';
+        const text = arrow + 'VWAP ' + cur.toFixed(2);
+        ctx.font = 'bold 11px sans-serif';
+        const tw = ctx.measureText(text).width + 12;
+        const ly = Math.max(10, Math.min(plotH - 10, y));
+        ctx.fillStyle = '#2a1a3e';
+        ctx.beginPath(); ctx.roundRect(plotW - tw - 2, ly - 9, tw, 18, 4); ctx.fill();
+        ctx.strokeStyle = VWAP_COLOR; ctx.stroke();
+        ctx.fillStyle = VWAP_COLOR; ctx.fillText(text, plotW - tw + 4, ly + 4);
+        ctx.font = '11px sans-serif';
+      }
     }
   }
   // v11 SuperTrend line: solid = confirmed bars, dashed tail = forming bar
@@ -1079,6 +1118,7 @@ function bind() {
   indChip('chipSQ',()=>showSQ,v=>showSQ=v,SQ_KEY);
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
   indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
+  indChip('chipVWAP',()=>showVWAP,v=>showVWAP=v,VWAP_KEY);
   $('chipTradeLines').onclick = () => {
     showTradeLines = !showTradeLines;
     if (!showTradeLines) hideTradeTip();

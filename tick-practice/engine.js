@@ -1035,8 +1035,85 @@
     return out;
   }
 
+  /* v23 session VWAP anchored at replay day start (t=0, 08:00 Taipei).
+     Decoded ticks are [tMs, price] only — no true volume — so each
+     tick weights 1 (tick-count proxy volume, labelled as such in UI).
+     Prefix sums built once per session load; every query is bounded by
+     cursor (ticks consumed) and by time, so no look-ahead: the value
+     at time t uses only ticks with time <= t already replayed. */
+  var VWAP_SLOPE_MS = 30 * 60000;
+  function vwapPrefix(ticks) {
+    var pref = new Float64Array(ticks.length + 1);
+    for (var i = 0; i < ticks.length; i++) pref[i + 1] = pref[i] + ticks[i][1];
+    return pref;
+  }
+  // count of ticks with time <= tMs, capped at cursor (binary search)
+  function vwapCountAt(ticks, cursor, tMs) {
+    var lo = 0, hi = Math.min(cursor, ticks.length);
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (ticks[mid - 1][0] <= tMs) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+  function vwapAt(pref, ticks, cursor, tMs) {
+    if (!pref || !ticks) return null;
+    var n = vwapCountAt(ticks, cursor, tMs);
+    return n > 0 ? pref[n] / n : null;
+  }
+  /* Downsampled line points [[tMs, vwap], ...] over the visible window
+     [tMin, tMax], never past nowMs/cursor (future part not drawn).
+     At most maxPoints points; first point is the VWAP value carried
+     into the window, last point extends flat to min(nowMs, tMax). */
+  function vwapSeries(pref, ticks, cursor, nowMs, tMin, tMax, maxPoints) {
+    if (!pref || !ticks || cursor <= 0) return [];
+    var endT = Math.min(nowMs, tMax);
+    if (endT < 0 || endT < tMin) return [];
+    var nEnd = vwapCountAt(ticks, cursor, endT);
+    if (nEnd <= 0) return [];
+    var startT = Math.max(0, tMin);
+    var nStart = vwapCountAt(ticks, cursor, startT);
+    var pts = [];
+    if (nStart > 0) pts.push([startT, pref[nStart] / nStart]);
+    var from = Math.max(nStart, 1), span = nEnd - from;
+    var step = Math.max(1, Math.ceil((span + 1) / Math.max(2, maxPoints || 400)));
+    for (var n = from; n <= nEnd; n += step)
+      pts.push([ticks[n - 1][0], pref[n] / n]);
+    if (pts.length && pts[pts.length - 1][0] < endT)
+      pts.push([endT, pref[nEnd] / nEnd]);
+    else if (!pts.length) pts.push([endT, pref[nEnd] / nEnd]);
+    return pts;
+  }
+  /* Status reading (annotation only): price side vs VWAP, distance,
+     slope = VWAP now vs VWAP 30 min ago (or since start if younger);
+     flat when |slope| < 0.05pt over that window. */
+  function vwapStatus(pref, ticks, cursor, nowMs, lastPrice) {
+    var value = vwapAt(pref, ticks, cursor, nowMs);
+    if (value == null) return null;
+    var pastT = Math.max(0, nowMs - VWAP_SLOPE_MS);
+    var past = vwapAt(pref, ticks, cursor, pastT);
+    var slope = past == null ? 0 : value - past;
+    var dist = lastPrice == null ? null : lastPrice - value;
+    return { value: value, slope: slope, slopeMs: nowMs - pastT,
+      slopeLabel: slope > 0.05 ? '上' : slope < -0.05 ? '下' : '平',
+      dist: dist,
+      sideLabel: dist == null ? '' : dist > 0 ? '上' : dist < 0 ? '下' : '貼齊' };
+  }
+  function vwapStatusText(st) {
+    if (!st) return 'VWAP 尚無 tick（按播放後開始累計）';
+    var mins = Math.round(st.slopeMs / 60000);
+    return 'VWAP ' + st.value.toFixed(2) +
+      '・價在 VWAP ' + (st.sideLabel === '貼齊' ? '貼齊' : st.sideLabel + '方') +
+      (st.dist == null ? '' : '（距 ' + Math.abs(st.dist).toFixed(2) + 'pt）') +
+      '・斜率' + st.slopeLabel + '（vs ' + mins + ' 分鐘前 ' +
+      (st.slope >= 0 ? '+' : '') + st.slope.toFixed(2) + 'pt）';
+  }
+
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
+    VWAP_SLOPE_MS: VWAP_SLOPE_MS, vwapPrefix: vwapPrefix,
+    vwapCountAt: vwapCountAt, vwapAt: vwapAt, vwapSeries: vwapSeries,
+    vwapStatus: vwapStatus, vwapStatusText: vwapStatusText,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
     TRADE_LINE_COLORS: TRADE_LINE_COLORS, tradeLineTone: tradeLineTone,
     tradeLineSegments: tradeLineSegments,
