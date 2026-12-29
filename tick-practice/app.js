@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v23 (session VWAP toggle, tick-count
+/* Tick replay practice app v24 (developing today VP POC/VAH/VAL,
+   incremental tick-count proxy from 08:00 Taipei, no look-ahead;
+   v23 session VWAP toggle, tick-count
    weighted, anchored 08:00 Taipei, no look-ahead; v22 trade lines decluttered: connector +
    buy/sell markers only, PnL/R info in hover/tap tooltip; v21
    right-click / tap / long-press chart
@@ -21,7 +23,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '23';
+const VERSION = '24';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -59,6 +61,17 @@ const DRAW_KEY = 'tickPracticeDrawingsV1';
 const POC_KEY = 'tickPracticeShowPoc', VA_KEY = 'tickPracticeShowVa';
 let showPoc = TickEngine.parseBoolPref(storageGet(POC_KEY), true);
 let showVa = TickEngine.parseBoolPref(storageGet(VA_KEY), false);
+/* v24 developing today VP: default off, persisted; incremental state
+   synced to cursor (only replayed ticks counted, no look-ahead) */
+const DEVVP_KEY = 'tickPracticeShowDevVp';
+let showDevVP = TickEngine.parseBoolPref(storageGet(DEVVP_KEY), false);
+let devVp = null; // TickEngine.createDevVp state for current session
+const DEVVP_COLOR = '#2dd4bf';
+function syncDevVp() {
+  if (!session) return null;
+  if (!devVp) devVp = TickEngine.createDevVp(TickEngine.devVpBin(session.symbol));
+  return TickEngine.devVpSync(devVp, ticks, cursor);
+}
 /* v10 H1 trend-state badge toggle: default on, persisted */
 const H1_TREND_KEY = 'tickPracticeShowH1Trend';
 let showH1Trend = TickEngine.parseBoolPref(storageGet(H1_TREND_KEY), true);
@@ -130,15 +143,17 @@ function indicators(cs) {
 }
 function tfLabel(){ return tfMin>=60?'H1':'M'+tfMin; }
 function updateIndUI(cs) {
-  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA],['chipVWAP',showVWAP],['chipTradeLines',showTradeLines]]) {
+  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA],['chipVWAP',showVWAP],['chipDevVp',showDevVP],['chipTradeLines',showTradeLines]]) {
     const el=$(id); if(el) el.classList.toggle('active',on);
   }
   const scopeSel = $('smcScope');
   if (scopeSel) { scopeSel.value = smcScope; scopeSel.disabled = !showSMC; }
   const el=$('indInfo'); if(!el) return;
-  if(!showST && !showSQ && !showSMC && !showMA && !showVWAP){ el.textContent=''; return; }
+  if(!showST && !showSQ && !showSMC && !showMA && !showVWAP && !showDevVP){ el.textContent=''; return; }
   const ind = (showST||showSQ||showSMC||showMA) ? indicators(cs || allCandles()) : null;
   const parts=[tfLabel()];
+  if(showDevVP) parts.push(TickEngine.devVpStatusText(
+    TickEngine.devVpStatus(syncDevVp(), sim ? sim.lastPrice : null)));
   if(showVWAP) parts.push(TickEngine.vwapStatusText(
     TickEngine.vwapStatus(vwapPref, ticks, cursor, simNowMs, sim ? sim.lastPrice : null)));
   if(ind && ind.ma){ const c=ind.ma.confirmed;
@@ -378,6 +393,7 @@ async function newSession(meta) {
   if (!j || !j.ticks || !j.symbol) throw new Error('當日資料格式不正確');
   session = j; ticks = decodeTicks(j.ticks); durationMs = j.durationMs;
   vwapPref = TickEngine.vwapPrefix(ticks); // once per load, O(1) queries
+  devVp = TickEngine.createDevVp(TickEngine.devVpBin(j.symbol));
   loadDrawingsFor(j.id); updateDrawHint();
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
   ctxDays = j.ctxDays || [];
@@ -736,6 +752,33 @@ function draw() {
     ctx.fillStyle = isPoc ? '#5a2d0c' : '#35255c';
     ctx.fillRect(plotW + 1, ty - 9, axisW - 2, 18);
     ctx.fillStyle = col; ctx.fillText(arrow + L.price.toFixed(2), plotW + 6, ty + 4);
+  }
+  // v24 developing today VP lines: synced incrementally to cursor
+  // (only replayed ticks, t>=0 = 08:00 Taipei start), display-only,
+  // not in pickGrabTarget / auto-scale; labels at right inside plot
+  // to avoid colliding with prior-day labels on the left.
+  if (showDevVP) {
+    const dv = TickEngine.devVpValue(syncDevVp());
+    for (const L of TickEngine.devVpLines(dv)) {
+      const y = Y(L.price);
+      const isPoc = L.kind === 'devpoc';
+      if (y >= 0 && y <= plotH) {
+        ctx.strokeStyle = DEVVP_COLOR; ctx.lineWidth = isPoc ? 2 : 1.4;
+        ctx.setLineDash(isPoc ? [] : [6, 4]);
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke();
+        ctx.setLineDash([]); ctx.lineWidth = 1;
+        const lab = `${L.label} ${L.price.toFixed(2)}`;
+        const tw = ctx.measureText(lab).width + 12;
+        ctx.fillStyle = '#042f2e';
+        ctx.beginPath(); ctx.roundRect(plotW - tw - 2, y - 10, tw, 20, 4); ctx.fill();
+        ctx.fillStyle = DEVVP_COLOR; ctx.fillText(lab, plotW - tw + 4, y + 4);
+      }
+      const ty = Math.max(9, Math.min(plotH - 9, y));
+      const arrow = y < 0 ? '▲' : y > plotH ? '▼' : '';
+      ctx.fillStyle = '#042f2e';
+      ctx.fillRect(plotW + 1, ty - 9, axisW - 2, 18);
+      ctx.fillStyle = DEVVP_COLOR; ctx.fillText(arrow + L.price.toFixed(2), plotW + 6, ty + 4);
+    }
   }
   // v5 drawings (data coords -> same place at M1/M5/M15/H1), under order
   // lines; v6: clipped to the plot, they do not affect the price scale
@@ -1119,6 +1162,7 @@ function bind() {
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
   indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
   indChip('chipVWAP',()=>showVWAP,v=>showVWAP=v,VWAP_KEY);
+  indChip('chipDevVp',()=>showDevVP,v=>showDevVP=v,DEVVP_KEY);
   $('chipTradeLines').onclick = () => {
     showTradeLines = !showTradeLines;
     if (!showTradeLines) hideTradeTip();

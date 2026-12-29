@@ -1109,11 +1109,105 @@
       (st.slope >= 0 ? '+' : '') + st.slope.toFixed(2) + 'pt）';
   }
 
+  /* v24 developing (today-so-far) volume profile: POC/VAH/VAL from
+     replay day start t=0 (08:00 Taipei), tick-count proxy volume
+     (each replayed tick weights 1, NOT CME volume). Incremental:
+     devVpSync only folds in ticks between the previously applied
+     cursor and the current cursor, so per-frame cost is O(new ticks)
+     plus a cached value-area expansion O(bins). Only ticks already
+     replayed (index < cursor) are ever counted: no look-ahead.
+     Binning matches prior-day VP: bin NQ 5pt / ES 1pt grid-aligned,
+     POC = center of max-count bin (ties: lower bin), value area =
+     70% expanded from POC toward the larger adjacent bin,
+     VAH = top edge / VAL = bottom edge of included bins. */
+  function devVpBin(symbol) { return symbol === 'NQ' ? 5 : 1; }
+  function createDevVp(bin) {
+    return { bin: bin > 0 ? bin : 1, counts: {}, total: 0, applied: 0,
+      pocIdx: null, pocCount: 0, cacheTotal: -1, cache: null };
+  }
+  function devVpReset(st) {
+    st.counts = {}; st.total = 0; st.applied = 0;
+    st.pocIdx = null; st.pocCount = 0; st.cacheTotal = -1; st.cache = null;
+    return st;
+  }
+  function devVpAdd(st, price) {
+    if (!isFinite(price)) return st;
+    var idx = Math.floor(price / st.bin);
+    var c = (st.counts[idx] || 0) + 1;
+    st.counts[idx] = c; st.total++;
+    if (c > st.pocCount || (c === st.pocCount &&
+        (st.pocIdx == null || idx < st.pocIdx))) {
+      st.pocIdx = idx; st.pocCount = c;
+    }
+    return st;
+  }
+  /* Fold ticks[applied..cursor) into the profile. If cursor moved
+     backwards (restart / new session) rebuild from scratch. */
+  function devVpSync(st, ticks, cursor) {
+    if (!st || !ticks) return st;
+    var target = Math.max(0, Math.min(cursor || 0, ticks.length));
+    if (target < st.applied) devVpReset(st);
+    for (var i = st.applied; i < target; i++)
+      if (ticks[i][0] >= 0) devVpAdd(st, ticks[i][1]);
+    st.applied = target;
+    return st;
+  }
+  function devVpValue(st) {
+    if (!st || st.total <= 0 || st.pocIdx == null) return null;
+    if (st.cacheTotal === st.total && st.cache) return st.cache;
+    var lo = st.pocIdx, hi = st.pocIdx, acc = st.counts[st.pocIdx] || 0;
+    var need = 0.70 * st.total;
+    while (acc < need) {
+      var below = st.counts[lo - 1] || 0, above = st.counts[hi + 1] || 0;
+      if (!below && !above) break;
+      if (above >= below) { hi++; acc += above; }
+      else { lo--; acc += below; }
+    }
+    st.cache = { poc: st.pocIdx * st.bin + st.bin / 2,
+      vah: (hi + 1) * st.bin, val: lo * st.bin,
+      bin: st.bin, total: st.total };
+    st.cacheTotal = st.total;
+    return st.cache;
+  }
+  function devVpLines(value) {
+    if (!value) return [];
+    return [
+      { kind: 'devvah', price: value.vah, label: '今日VAH' },
+      { kind: 'devpoc', price: value.poc, label: '今日POC' },
+      { kind: 'devval', price: value.val, label: '今日VAL' }];
+  }
+  /* Status reading (annotation only): where last price sits vs the
+     developing value area, distance to nearest edge when outside. */
+  function devVpStatus(st, lastPrice) {
+    var v = devVpValue(st);
+    if (!v) return null;
+    var zone = '內', dist = 0;
+    if (lastPrice != null && isFinite(lastPrice)) {
+      if (lastPrice > v.vah) { zone = '上'; dist = lastPrice - v.vah; }
+      else if (lastPrice < v.val) { zone = '下'; dist = v.val - lastPrice; }
+    }
+    return { poc: v.poc, vah: v.vah, val: v.val, total: v.total,
+      zone: zone, dist: dist };
+  }
+  function devVpStatusText(st) {
+    if (!st) return '今日VP 尚無 tick（按播放後自台北08:00累計）';
+    return '今日POC ' + st.poc.toFixed(2) +
+      '・VAH ' + st.vah.toFixed(2) + '・VAL ' + st.val.toFixed(2) +
+      '・價在價值區' + st.zone +
+      (st.zone === '內' ? '' : '（距邊緣 ' + st.dist.toFixed(2) + 'pt）') +
+      '・tick數代理量 ' + st.total.toLocaleString();
+  }
+
+
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     VWAP_SLOPE_MS: VWAP_SLOPE_MS, vwapPrefix: vwapPrefix,
     vwapCountAt: vwapCountAt, vwapAt: vwapAt, vwapSeries: vwapSeries,
     vwapStatus: vwapStatus, vwapStatusText: vwapStatusText,
+    devVpBin: devVpBin, createDevVp: createDevVp, devVpReset: devVpReset,
+    devVpAdd: devVpAdd, devVpSync: devVpSync, devVpValue: devVpValue,
+    devVpLines: devVpLines, devVpStatus: devVpStatus,
+    devVpStatusText: devVpStatusText,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
     TRADE_LINE_COLORS: TRADE_LINE_COLORS, tradeLineTone: tradeLineTone,
     tradeLineSegments: tradeLineSegments,
