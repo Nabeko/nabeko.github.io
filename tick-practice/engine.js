@@ -687,6 +687,43 @@
       out.push({ kind: 'val', price: priorVP.val, label: '前日VAL' });
     return out;
   }
+  /* v20 Tradovate-style trade execution lines: one straight connector
+     per completed trade from entry point (entryTimeMs, entry) to exit
+     point (exitTimeMs, exit), green when usd>0, red when usd<0, gray
+     when exactly 0; plus, while a position is open, a live segment
+     from the entry point to (lastTimeMs, lastPrice) colored by the
+     current unrealized PnL. Pure data coordinates (ms + price), so the
+     app renders them identically at M1/M5/M15/H1; display-only — app
+     never passes them to pickGrabTarget or priceRangeForView, so they
+     cannot be grabbed or pin the auto-scale. Partial exits would each
+     be their own trade record, hence their own segment. */
+  var TRADE_LINE_COLORS = { win: '#3fb950', loss: '#f85149', flat: '#8b949e' };
+  function tradeLineTone(usd) { return usd > 0 ? 'win' : usd < 0 ? 'loss' : 'flat'; }
+  function tradeLineSegments(trades, position, lastPrice, lastTimeMs, dollarPerPt) {
+    var out = [];
+    (trades || []).forEach(function (t) {
+      if (!t || !isFinite(t.entryTimeMs) || !isFinite(t.exitTimeMs) ||
+          !isFinite(t.entry) || !isFinite(t.exit) || !isFinite(t.usd)) return;
+      var tone = tradeLineTone(t.usd);
+      out.push({ open: false, side: t.side, qty: t.qty,
+        t1: t.entryTimeMs, p1: t.entry, t2: t.exitTimeMs, p2: t.exit,
+        pts: t.pts, usd: t.usd, r: t.r != null ? t.r : null,
+        tone: tone, color: TRADE_LINE_COLORS[tone] });
+    });
+    if (position && lastPrice != null && isFinite(lastPrice) &&
+        isFinite(position.entryTimeMs) && isFinite(position.entry)) {
+      var pts = (lastPrice - position.entry) * position.side;
+      var usd = pts * (dollarPerPt || 0) * (position.qty || 1);
+      var tone2 = tradeLineTone(usd);
+      out.push({ open: true, side: position.side, qty: position.qty,
+        t1: position.entryTimeMs, p1: position.entry,
+        t2: lastTimeMs, p2: lastPrice,
+        pts: pts, usd: usd,
+        r: position.initialRiskUsd > 0 ? usd / position.initialRiskUsd : null,
+        tone: tone2, color: TRADE_LINE_COLORS[tone2] });
+    }
+    return out;
+  }
   /* v10 H1 trend-state (regime) label. Exact definition from the
      prior-low validation: H1 EMA20/50 (Dukascopy CFD bid, adjust=False,
      min 60 bars), evaluated on the last completed H1 bar:
@@ -1001,6 +1038,8 @@
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
     indicatorLines: indicatorLines, parseBoolPref: parseBoolPref,
+    TRADE_LINE_COLORS: TRADE_LINE_COLORS, tradeLineTone: tradeLineTone,
+    tradeLineSegments: tradeLineSegments,
     classifyH1Regime: classifyH1Regime, regimeAt: regimeAt,
     regimeLabel: regimeLabel,
     DAY_RISK_DEFAULTS: DAY_RISK_DEFAULTS,

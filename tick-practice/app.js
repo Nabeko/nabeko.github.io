@@ -1,5 +1,8 @@
 'use strict';
-/* Tick replay practice app v18 （均線三刀流 MA20/60/240 toggle, follows
+/* Tick replay practice app v20 (Tradovate-style trade execution lines:
+   green=profit / red=loss connector from entry to exit point with
+   buy/sell markers, open position dashed to current price; v19 drag
+   freeze; v18 均線三刀流 MA20/60/240 toggle, follows
    chart TF, H1/M15 prior closes embedded per day so MA240 works at
    session start; v17 loading-failure fix: draw() segs typo,
    guarded init with stage badge, fetch retry, visible reload button;
@@ -13,7 +16,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '19';
+const VERSION = '20';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -57,6 +60,9 @@ let showSMC = TickEngine.parseBoolPref(storageGet(SMC_KEY), false);
 /* v18 均線三刀流 MA20/60/240: default off, persisted, follows chart TF */
 const MA_KEY = 'tickPracticeShowMaTriple';
 let showMA = TickEngine.parseBoolPref(storageGet(MA_KEY), false);
+/* v20 成交線 (trade execution lines): default ON, persisted */
+const TRADE_LINE_KEY = 'tickPracticeShowTradeLines';
+let showTradeLines = TickEngine.parseBoolPref(storageGet(TRADE_LINE_KEY), true);
 /* v13 SMC display scope: default 最近一段 (latest structure leg only),
    persisted; display-only, computation/no-lookahead unchanged */
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
@@ -109,7 +115,7 @@ function indicators(cs) {
 }
 function tfLabel(){ return tfMin>=60?'H1':'M'+tfMin; }
 function updateIndUI(cs) {
-  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA]]) {
+  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA],['chipTradeLines',showTradeLines]]) {
     const el=$(id); if(el) el.classList.toggle('active',on);
   }
   const scopeSel = $('smcScope');
@@ -674,6 +680,70 @@ function draw() {
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(crosshair.x, crosshair.y); ctx.stroke(); ctx.setLineDash([]);
     }
   }
+  // v20 成交線 Tradovate-style trade execution lines: connector from
+  // entry point to exit point (green profit / red loss / gray flat),
+  // 買/賣 triangle markers at both ends, PnL label near exit; open
+  // position = dashed connector entry -> current price/time colored
+  // by unrealized PnL. Data coordinates (same at every TF), clipped to
+  // plot, excluded from y auto-scale, never grabbable (not passed to
+  // pickGrabTarget); drawn above candles/indicators/drawings, below
+  // last-price and order lines/labels.
+  if (showTradeLines && sim) {
+    const segs = TickEngine.tradeLineSegments(
+      sim.trades, sim.position, sim.lastPrice, simNowMs, sim.spec.dollarPerPt);
+    const marker = (x, y, buy, col) => {
+      if (x < -8 || x > plotW + 8 || y < -8 || y > plotH + 8) return;
+      ctx.fillStyle = col; ctx.strokeStyle = '#0d1117'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (buy) { ctx.moveTo(x, y - 7); ctx.lineTo(x - 6, y + 5); ctx.lineTo(x + 6, y + 5); }
+      else { ctx.moveTo(x, y + 7); ctx.lineTo(x - 6, y - 5); ctx.lineTo(x + 6, y - 5); }
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.font = 'bold 10px sans-serif'; ctx.fillStyle = col;
+      ctx.fillText(buy ? '買' : '賣', x + 8, y + 3);
+      ctx.font = '11px sans-serif';
+    };
+    const pnlLabs = [];
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
+    for (const s of segs) {
+      const x1 = X(s.t1), y1 = Y(s.p1), x2 = X(s.t2), y2 = Y(s.p2);
+      if ((x1 < 0 && x2 < 0) || (x1 > plotW && x2 > plotW)) continue;
+      ctx.strokeStyle = s.color; ctx.lineWidth = 2;
+      ctx.setLineDash(s.open ? [6, 4] : []);
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+      // entry marker direction = trade side (long 買 / short 賣);
+      // exit marker is the opposite side (closed trades only — the
+      // open segment's far end is the live price, no exit yet)
+      marker(x1, y1, s.side > 0, s.color);
+      if (!s.open) marker(x2, y2, s.side < 0, s.color);
+      if (x2 >= -30 && x2 <= plotW + 30 && y2 >= -20 && y2 <= plotH + 20) {
+        const txt = fmtSignedUsd(s.usd) +
+          (s.r != null ? ' ' + (s.r >= 0 ? '+' : '') + s.r.toFixed(2) + 'R'
+                       : ' ' + (s.pts >= 0 ? '+' : '') + s.pts.toFixed(2) + 'pt');
+        pnlLabs.push({ txt, col: s.color, x: x2, y: y2 });
+      }
+    }
+    ctx.restore();
+    // PnL labels near exit/current point, de-overlapped vertically
+    ctx.font = 'bold 11px sans-serif';
+    for (const L of pnlLabs) {
+      L.tw = ctx.measureText(L.txt).width + 12;
+      L.lx = Math.max(2, Math.min(plotW - L.tw - 2, L.x + 14));
+      L.ly = Math.max(10, Math.min(plotH - 10, L.y - 14));
+    }
+    pnlLabs.sort((a, b) => a.ly - b.ly);
+    for (let i = 1; i < pnlLabs.length; i++)
+      if (pnlLabs[i].ly - pnlLabs[i - 1].ly < 19) pnlLabs[i].ly = pnlLabs[i - 1].ly + 19;
+    for (let i = pnlLabs.length - 2; i >= 0; i--)
+      if (pnlLabs[i + 1].ly - pnlLabs[i].ly < 19) pnlLabs[i].ly = pnlLabs[i + 1].ly - 19;
+    for (const L of pnlLabs) {
+      ctx.fillStyle = '#161b22';
+      ctx.beginPath(); ctx.roundRect(L.lx, L.ly - 9, L.tw, 18, 4); ctx.fill();
+      ctx.strokeStyle = L.col; ctx.stroke();
+      ctx.fillStyle = L.col; ctx.fillText(L.txt, L.lx + 6, L.ly + 4);
+    }
+    ctx.font = '11px sans-serif';
+  }
   // last price line + tag
   if (sim && sim.lastPrice != null) {
     const y = Y(sim.lastPrice);
@@ -916,6 +986,11 @@ function bind() {
   indChip('chipSQ',()=>showSQ,v=>showSQ=v,SQ_KEY);
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
   indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
+  $('chipTradeLines').onclick = () => {
+    showTradeLines = !showTradeLines;
+    try { localStorage.setItem(TRADE_LINE_KEY, showTradeLines ? '1' : '0'); } catch {}
+    updateIndUI(); draw();
+  };
   $('smcScope').onchange = () => {
     smcScope = TickEngine.parseSmcScopePref($('smcScope').value);
     localStorage.setItem(SMC_SCOPE_KEY, smcScope);
