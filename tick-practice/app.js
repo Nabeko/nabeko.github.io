@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v16 (chained day, fully continuous: asia
+/* Tick replay practice app v17 (loading-failure fix: draw() segs typo,
+   guarded init with stage badge, fetch retry, visible reload button;
+   v16 chained day, fully continuous: asia (chained day, fully continuous: asia
    08:00 Taipei -> 07:30 London incl. midday -> euro 07:30-11:00 London
    -> overlap 06:00-09:30 ET, one blind day 08:00 Taipei -> US open,
    position/orders carry across segment boundaries, auto-flat 09:30 ET
@@ -9,13 +11,15 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '16';
+const VERSION = '17';
+/* localStorage may throw (privacy mode / corrupt data): never block loading */
+function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
 let sessions = [], session = null, ticks = [], cursor = 0;
 let ctxCandles1m = [], ctxDays = [];
 let sim = null, playing = false, speed = 1;
 const TF_KEY = 'tickPracticeTf';
-let tfMin = [1,5,15,60].includes(+localStorage.getItem(TF_KEY)) ? +localStorage.getItem(TF_KEY) : 5;
+let tfMin = [1,5,15,60].includes(+storageGet(TF_KEY)) ? +storageGet(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
@@ -29,20 +33,20 @@ let drawings = [], selectedDrawingId = null, pendingTrend = null; // {tMs,price}
 const DRAW_KEY = 'tickPracticeDrawingsV1';
 /* v8 prior-day VP toggles: POC default on, VAH/VAL default off, persisted */
 const POC_KEY = 'tickPracticeShowPoc', VA_KEY = 'tickPracticeShowVa';
-let showPoc = TickEngine.parseBoolPref(localStorage.getItem(POC_KEY), true);
-let showVa = TickEngine.parseBoolPref(localStorage.getItem(VA_KEY), false);
+let showPoc = TickEngine.parseBoolPref(storageGet(POC_KEY), true);
+let showVa = TickEngine.parseBoolPref(storageGet(VA_KEY), false);
 /* v10 H1 trend-state badge toggle: default on, persisted */
 const H1_TREND_KEY = 'tickPracticeShowH1Trend';
-let showH1Trend = TickEngine.parseBoolPref(localStorage.getItem(H1_TREND_KEY), true);
+let showH1Trend = TickEngine.parseBoolPref(storageGet(H1_TREND_KEY), true);
 /* v11/v12 indicator toggles: default off, persisted, follow chart TF */
 const ST_KEY='tickPracticeShowSuperTrend', SQ_KEY='tickPracticeShowSqueeze', SMC_KEY='tickPracticeShowSmc';
-let showST = TickEngine.parseBoolPref(localStorage.getItem(ST_KEY), false);
-let showSQ = TickEngine.parseBoolPref(localStorage.getItem(SQ_KEY), false);
-let showSMC = TickEngine.parseBoolPref(localStorage.getItem(SMC_KEY), false);
+let showST = TickEngine.parseBoolPref(storageGet(ST_KEY), false);
+let showSQ = TickEngine.parseBoolPref(storageGet(SQ_KEY), false);
+let showSMC = TickEngine.parseBoolPref(storageGet(SMC_KEY), false);
 /* v13 SMC display scope: default 最近一段 (latest structure leg only),
    persisted; display-only, computation/no-lookahead unchanged */
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
-let smcScope = TickEngine.parseSmcScopePref(localStorage.getItem(SMC_SCOPE_KEY));
+let smcScope = TickEngine.parseSmcScopePref(storageGet(SMC_SCOPE_KEY));
 let indCache = { key:'', st:null, sq:null, smc:null };
 /* chained day helpers (no session-type selector) */
 function segments() { return (session && session.segments) || []; }
@@ -109,7 +113,7 @@ function updateH1TrendBadge() {
 }
 /* v9 day-risk settings: persisted, applied to the live sim immediately */
 const DAY_RISK_KEY = 'tickPracticeDayRiskV1';
-let dayRisk = TickEngine.parseDayRiskSettings(localStorage.getItem(DAY_RISK_KEY));
+let dayRisk = TickEngine.parseDayRiskSettings(storageGet(DAY_RISK_KEY));
 function updateDayRiskUI() {
   const stopBtn = $('chipDayStop'), profitBtn = $('chipDayProfit');
   if (!stopBtn || !profitBtn) return;
@@ -160,7 +164,7 @@ function updateVpChips() {
       (revealed && vp.priorDate ? ` · 前日 ${vp.priorDate}` : '')
     : '';
 }
-function loadAllDrawings() { try { return JSON.parse(localStorage.getItem(DRAW_KEY)) || {}; } catch { return {}; } }
+function loadAllDrawings() { try { const v = JSON.parse(storageGet(DRAW_KEY)); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; } catch { return {}; } }
 function loadDrawingsFor(id) {
   const all = loadAllDrawings();
   drawings = TickEngine.deserializeDrawings(JSON.stringify(all[id] || []));
@@ -212,13 +216,43 @@ function fmtClock(ms) {
 function fmtUsd(v) { return (v < 0 ? '-US$' : 'US$') + Math.abs(v).toFixed(0); }
 function fmtSignedUsd(v) { return (v >= 0 ? '+' : '-') + 'US$' + Math.abs(v).toFixed(0); }
 
+/* v17: loading must never fail silently (stuck 載入中…). Stage is shown in
+   the badge, fetches bypass cache and auto-retry once with a cache-bust
+   timestamp, and any failure surfaces a plain-Chinese error + retry button. */
+let loadStage = '場次清單';
+function setLoading(stage) {
+  loadStage = stage;
+  $('symBadge').textContent = `載入${stage}…`;
+  const b = $('btnRetryLoad'); if (b) b.style.display = 'none';
+}
+function showLoadError(stage, err) {
+  const msg = err && err.message ? err.message : String(err || '未知錯誤');
+  $('symBadge').textContent = `⚠ 載入失敗（${stage}）：${msg}，請按「重新載入」再試`;
+  const b = $('btnRetryLoad'); if (b) { b.style.display = ''; b.disabled = false; }
+  try { logLine(`⚠ 載入失敗（${stage}）：${msg}。網路或快取問題可按上方「重新載入」再試。`); } catch {}
+}
+async function fetchJson(url) {
+  const attempt = async u => {
+    const r = await fetch(u, { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  };
+  try { return await attempt(url); }
+  catch (e) { return attempt(url + '&_=' + Date.now()); } // one auto-retry, cache-busted
+}
 async function loadSessions() {
-  const r = await fetch('data/sessions.json?v=' + VERSION); const j = await r.json();
+  setLoading('場次清單');
+  const j = await fetchJson('data/sessions.json?v=' + VERSION);
+  if (!j || !Array.isArray(j.sessions) || !j.sessions.length)
+    throw new Error('場次清單格式不正確');
   sessions = j.sessions;
 }
 async function newSession(meta) {
+  setLoading('當日資料');
   if (!meta) meta = sessions[Math.floor(Math.random() * sessions.length)];
-  const r = await fetch(meta.file + '?v=' + VERSION); const j = await r.json();
+  if (!meta || !meta.file) throw new Error('場次清單尚未載入');
+  const j = await fetchJson(meta.file + '?v=' + VERSION);
+  if (!j || !j.ticks || !j.symbol) throw new Error('當日資料格式不正確');
   session = j; ticks = decodeTicks(j.ticks); durationMs = j.durationMs;
   loadDrawingsFor(j.id); updateDrawHint();
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
@@ -227,6 +261,7 @@ async function newSession(meta) {
   const sl = j.symbol === 'NQ' ? 10 : 2.5;
   $('slPts').value = sl; $('tpPts').value = sl * 2;
   resetSim();
+  const rb = $('btnRetryLoad'); if (rb) rb.style.display = 'none';
   $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 亞盤→歐盤→歐美重疊 · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
   updateVpChips();
@@ -383,7 +418,7 @@ function draw() {
     ctx.fillStyle = '#8b949e'; ctx.fillText(d.label, X(d.tMs) + 4, 14);
   }
   // chained-day segment markers
-  const marks = TickEngine.chainMarkers(segs);
+  const marks = TickEngine.chainMarkers(segments());
   for (const [t, lab, col] of marks) {
     if (t < view.tMin || t > view.tMax) continue;
     ctx.strokeStyle = col; ctx.setLineDash([4, 4]);
@@ -668,7 +703,19 @@ function updateQtyInfo() {
 
 /* ---------- history ---------- */
 const HIST_KEY = 'tickPracticeHistoryV1';
-function loadHist() { try { return JSON.parse(localStorage.getItem(HIST_KEY)) || []; } catch { return []; } }
+function loadHist() {
+  try {
+    const v = JSON.parse(storageGet(HIST_KEY));
+    if (!Array.isArray(v)) return [];
+    return v.filter(h => h && typeof h === 'object').map(h => ({
+      ...h,
+      symbol: typeof h.symbol === 'string' ? h.symbol : '?',
+      trades: Array.isArray(h.trades) ? h.trades.filter(t => t && typeof t === 'object') : [],
+      realizedUsd: Number.isFinite(h.realizedUsd) ? h.realizedUsd : 0,
+      totalR: Number.isFinite(h.totalR) ? h.totalR : 0
+    }));
+  } catch { return []; }
+}
 function finishSession() {
   if (sessionSaved || !sim) return; sessionSaved = true;
   const hist = loadHist();
@@ -687,6 +734,10 @@ function finishSession() {
   renderHist();
 }
 function renderHist() {
+  try { renderHistInner(); }
+  catch { try { $('stats').textContent = '歷史紀錄讀取失敗（不影響練習）'; } catch {} }
+}
+function renderHistInner() {
   const hist = loadHist();
   const all = hist.flatMap(h => h.trades);
   const wins = all.filter(t => t.usd > 0).length;
@@ -769,7 +820,7 @@ function bind() {
   updateDrawHint();
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
-  $('btnNew').onclick = () => newSession();
+  $('btnNew').onclick = () => { newSession().catch(e => showLoadError(loadStage, e)); };
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
   updateVpChips();
@@ -1038,9 +1089,17 @@ function bind() {
   });
 }
 
+async function initLoad() {
+  try {
+    if (!sessions.length) await loadSessions();
+    await newSession();
+  } catch (e) { showLoadError(loadStage, e); }
+}
 (async () => {
-  bind(); renderHist();
-  await loadSessions();
-  await newSession();
-  requestAnimationFrame(frame);
+  requestAnimationFrame(frame); // animation loop starts regardless of load outcome
+  const rb = $('btnRetryLoad');
+  if (rb) rb.onclick = () => { initLoad(); };
+  try { bind(); } catch (e) { showLoadError('初始化', e); }
+  try { renderHist(); } catch { /* history must never block loading */ }
+  await initLoad();
 })();
