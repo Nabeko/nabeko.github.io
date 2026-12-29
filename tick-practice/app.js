@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v17 (loading-failure fix: draw() segs typo,
+/* Tick replay practice app v18 （均線三刀流 MA20/60/240 toggle, follows
+   chart TF, H1/M15 prior closes embedded per day so MA240 works at
+   session start; v17 loading-failure fix: draw() segs typo,
    guarded init with stage badge, fetch retry, visible reload button;
    v16 chained day, fully continuous: asia (chained day, fully continuous: asia
    08:00 Taipei -> 07:30 London incl. midday -> euro 07:30-11:00 London
@@ -11,7 +13,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '17';
+const VERSION = '18';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -43,11 +45,14 @@ const ST_KEY='tickPracticeShowSuperTrend', SQ_KEY='tickPracticeShowSqueeze', SMC
 let showST = TickEngine.parseBoolPref(storageGet(ST_KEY), false);
 let showSQ = TickEngine.parseBoolPref(storageGet(SQ_KEY), false);
 let showSMC = TickEngine.parseBoolPref(storageGet(SMC_KEY), false);
+/* v18 均線三刀流 MA20/60/240: default off, persisted, follows chart TF */
+const MA_KEY = 'tickPracticeShowMaTriple';
+let showMA = TickEngine.parseBoolPref(storageGet(MA_KEY), false);
 /* v13 SMC display scope: default 最近一段 (latest structure leg only),
    persisted; display-only, computation/no-lookahead unchanged */
 const SMC_SCOPE_KEY = 'tickPracticeSmcScope';
 let smcScope = TickEngine.parseSmcScopePref(storageGet(SMC_SCOPE_KEY));
-let indCache = { key:'', st:null, sq:null, smc:null };
+let indCache = { key:'', st:null, sq:null, smc:null, ma:null };
 /* chained day helpers (no session-type selector) */
 function segments() { return (session && session.segments) || []; }
 function curSegment() { return TickEngine.segmentAt(segments(), simNowMs); }
@@ -65,27 +70,48 @@ function updateSegProgress() {
     ? `目前：${TickEngine.SESSION_TYPES[cur.type].label} · 台北 ${fmtClock(simNowMs)}`
     : (simNowMs >= durationMs ? '本日結束（09:30 ET 美股開盤平倉）' : '');
 }
+/* v18: embedded prior closes [[dMin, close]...] -> [[tMs, close]...];
+   only H1/M15 need them (context < 240 bars), M1/M5 context suffices */
+let maPriorCache = { id: null, h1: null, m15: null };
+function maPriorFor(tf) {
+  if (!session || !session.maPrior) return null;
+  if (maPriorCache.id !== session.id) {
+    const conv = a => Array.isArray(a)
+      ? a.filter(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1]))
+          .map(p => [p[0] * 60000, p[1]]) : null;
+    maPriorCache = { id: session.id,
+      h1: conv(session.maPrior.h1), m15: conv(session.maPrior.m15) };
+  }
+  return tf === 60 ? maPriorCache.h1 : tf === 15 ? maPriorCache.m15 : null;
+}
 function indicators(cs) {
   const stepMs = tfMin*60000;
-  const key = [tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC,smcScope].join(':');
+  // session id in key: cursor/simNow reset to 0 on load/new day, without
+  // it the cache would serve the previous day's (or empty pre-load) values
+  const key = [session ? session.id : '',tfMin,cursor,Math.floor(simNowMs/stepMs),showST,showSQ,showSMC,smcScope,showMA].join(':');
   if (indCache.key !== key) {
     indCache = { key,
       st: showST ? TickEngine.superTrend(cs, stepMs, simNowMs) : null,
       sq: showSQ ? TickEngine.squeeze(cs, stepMs, simNowMs) : null,
-      smc: showSMC ? TickEngine.smcScopeFilter(TickEngine.smc(cs, stepMs, simNowMs), smcScope) : null };
+      smc: showSMC ? TickEngine.smcScopeFilter(TickEngine.smc(cs, stepMs, simNowMs), smcScope) : null,
+      ma: showMA ? TickEngine.maTriple(cs, stepMs, simNowMs, maPriorFor(tfMin)) : null };
   }
   return indCache;
 }
 function tfLabel(){ return tfMin>=60?'H1':'M'+tfMin; }
 function updateIndUI(cs) {
-  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC]]) {
+  for (const [id,on] of [['chipST',showST],['chipSQ',showSQ],['chipSMC',showSMC],['chipMA',showMA]]) {
     const el=$(id); if(el) el.classList.toggle('active',on);
   }
   const scopeSel = $('smcScope');
   if (scopeSel) { scopeSel.value = smcScope; scopeSel.disabled = !showSMC; }
   const el=$('indInfo'); if(!el) return;
-  if(!showST && !showSQ && !showSMC){ el.textContent=''; return; }
+  if(!showST && !showSQ && !showSMC && !showMA){ el.textContent=''; return; }
   const ind = indicators(cs || allCandles()), parts=[tfLabel()];
+  if(ind.ma){ const c=ind.ma.confirmed;
+    const v=(x)=>x==null?'暖機中':x.toFixed(2);
+    parts.push(c?`三刀流 ${TickEngine.maAlignmentLabel(ind.ma.alignment)}・MA20 ${v(c.ma20)}・MA60 ${v(c.ma60)}・MA240 ${v(c.ma240)}`+
+      (ind.ma.warmup240>0?`（MA240 還差 ${ind.ma.warmup240} 根）`:''):'三刀流 暖機中'); }
   if(ind.st){ const c=ind.st.confirmed;
     parts.push(c?`SuperTrend ${c.dir>0?'多頭':'空頭'}・線 ${c.value.toFixed(2)}・距現價 ${Math.abs((sim?sim.lastPrice:c.value)-c.value).toFixed(2)}pt`:'SuperTrend 暖機中'); }
   if(ind.sq){ const c=ind.sq.confirmed;
@@ -372,7 +398,7 @@ function draw() {
   ctx.fillStyle = '#0d1117'; ctx.fillRect(0, 0, W, H);
   const axisW = 68, plotW = W - axisW;
   const cs = allCandles();
-  const ind = (showST||showSQ||showSMC) ? indicators(cs) : null;
+  const ind = (showST||showSQ||showSMC||showMA) ? indicators(cs) : null;
   const subH = showSQ ? Math.round((H-24)*0.22) : 0;
   const plotH = H - 24 - subH;
   const stepMs = tfMin * 60000;
@@ -468,6 +494,51 @@ function draw() {
       ctx.fillText(ev.kind, x-12, ev.dir>0 ? y-8 : y+16);
     }
     ctx.font = '11px sans-serif';
+  }
+  // v18 均線三刀流 MA20/60/240: solid = completed bars, dashed tail =
+  // forming bar (live value); excluded from y auto-scale, clipped to
+  // plot; right-edge labels with values, clamped ▲▼ when off-screen
+  if (ind && ind.ma) {
+    const maCols = [['ma20', '#f778ba', 'MA20'], ['ma60', '#e3b341', 'MA60'],
+                    ['ma240', '#39c5cf', 'MA240']];
+    const pts = ind.ma.points;
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, plotW, plotH); ctx.clip();
+    for (const [field, col] of maCols) {
+      ctx.strokeStyle = col; ctx.lineWidth = 1.8;
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1][field], b = pts[i][field];
+        if (a == null || b == null) continue;
+        const x1 = X(pts[i - 1].t + stepMs / 2), x2 = X(pts[i].t + stepMs / 2);
+        if (x2 < 0 || x1 > plotW) continue;
+        ctx.setLineDash(i >= ind.ma.completed ? [4, 4] : []);
+        ctx.beginPath(); ctx.moveTo(x1, Y(a)); ctx.lineTo(x2, Y(b)); ctx.stroke();
+      }
+    }
+    ctx.restore(); ctx.setLineDash([]); ctx.lineWidth = 1;
+    // labels: latest value (forming if present else confirmed),
+    // de-overlapped vertically, inside right edge of the plot
+    const latest = ind.ma.forming || ind.ma.confirmed;
+    if (latest) {
+      ctx.font = 'bold 11px sans-serif';
+      const labs = maCols.filter(([f]) => latest[f] != null).map(([f, col, name]) => {
+        const y = Y(latest[f]);
+        return { col, text: `${name} ${latest[f].toFixed(2)}`,
+                 arrow: y < 10 ? '▲' : y > plotH - 10 ? '▼' : '',
+                 y: Math.max(10, Math.min(plotH - 10, y)) };
+      }).sort((a, b) => a.y - b.y);
+      for (let i = 1; i < labs.length; i++)
+        if (labs[i].y - labs[i - 1].y < 19) labs[i].y = labs[i - 1].y + 19;
+      for (let i = labs.length - 2; i >= 0; i--)
+        if (labs[i + 1].y - labs[i].y < 19) labs[i].y = labs[i + 1].y - 19;
+      for (const L of labs) {
+        const tw = ctx.measureText(L.arrow + L.text).width + 12;
+        ctx.fillStyle = '#161b22';
+        ctx.beginPath(); ctx.roundRect(plotW - tw - 2, L.y - 9, tw, 18, 4); ctx.fill();
+        ctx.strokeStyle = L.col; ctx.stroke();
+        ctx.fillStyle = L.col; ctx.fillText(L.arrow + L.text, plotW - tw + 4, L.y + 4);
+      }
+      ctx.font = '11px sans-serif';
+    }
   }
   // v11 SuperTrend line: solid = confirmed bars, dashed tail = forming bar
   if (ind && ind.st) {
@@ -832,6 +903,7 @@ function bind() {
   indChip('chipST',()=>showST,v=>showST=v,ST_KEY);
   indChip('chipSQ',()=>showSQ,v=>showSQ=v,SQ_KEY);
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
+  indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
   $('smcScope').onchange = () => {
     smcScope = TickEngine.parseSmcScopePref($('smcScope').value);
     localStorage.setItem(SMC_SCOPE_KEY, smcScope);

@@ -69,6 +69,7 @@ td:first-child,th:first-child{text-align:left}
 #chipST.active{background:#14532d;border-color:var(--green);color:#7ee787;font-weight:700}
 #chipSQ.active{background:#3a2f0b;border-color:var(--amber);color:#e3b341;font-weight:700}
 #chipSMC.active{background:#35255c;border-color:#bc8cff;color:#d2a8ff;font-weight:700}
+#chipMA.active{background:#3a2f0b;border-color:#e3b341;color:#f778ba;font-weight:700}
 #smcScope{width:auto;min-height:40px;border-radius:999px;padding:6px 10px;font-size:13.5px}
 #smcScope:disabled{opacity:.45}
 #indInfo{font-size:12.5px;color:#e3b341;line-height:1.5}
@@ -156,6 +157,7 @@ td:first-child,th:first-child{text-align:left}
       <button id="chipST">SuperTrend</button>
       <button id="chipSQ">Squeeze</button>
       <button id="chipSMC">SMC</button>
+      <button id="chipMA">三刀流 MA20/60/240</button>
       <select id="smcScope" title="SMC 顯示範圍" aria-label="SMC 顯示範圍">
         <option value="recent1">最近一段</option>
         <option value="recent3">最近三段</option>
@@ -165,7 +167,7 @@ td:first-child,th:first-child{text-align:left}
       <span id="vpInfo"></span>
     </div>
     <p id="indInfo"></p>
-    <p id="vpNote">前日POC＝前一美股正規盤 09:30–16:00 ET 的量價分布最高量價位，VAH/VAL 為 70% 價值區上下緣；量為 Dukascopy CFD tick 量（非 CME 合約量），bin NQ 5pt／ES 1pt。指標線只顯示、不可拖曳，所有週期同一價位。H1趨勢＝最後完成 H1 的 EMA20/50 狀態（上漲：收盤&gt;EMA20&gt;EMA50 且 EMA20 高於 3 根前；下跌反之；其餘盤整），每根 H1 完成才更新、不用未完成 K 線；是趨勢脈絡濾網，不是進場訊號。<b>SuperTrend(10,3)</b>：跟目前週期，線在價格下方＝多頭、上方＝空頭，收盤穿線才翻向（虛線段是未完成 K 線，僅供參考）。<b>Squeeze</b>：副圖柱＝動能方向（零軸上偏多、下偏空，顏色變淡＝動能衰減），黃點＝波動壓縮中、黃點消失＝釋放，順柱方向判讀。<b>SMC 簡化版</b>：內部結構（5 根擺動）BOS＝順勢突破、CHoCH＝逆勢突破可能反轉；OB＝突破前最後一根反向 K 的區間、FVG＝三根 K 的跳空缺口區，價格回落區內再判讀，收盤穿破區間標失效（不消失）。SMC 顯示範圍預設「最近一段」：只畫最近一次結構突破那一段（自被突破的擺動極值起確認的 OB/FVG＋該次 BOS/CHoCH），可切最近三段／全部，舊段自動隱藏、只是不畫、計算不變。三者都只用回放當下已完成的 K 線確認、切週期依該週期重算（回放/訂單/持倉不重置），是判讀地圖不是進場訊號。</p>
+    <p id="vpNote">前日POC＝前一美股正規盤 09:30–16:00 ET 的量價分布最高量價位，VAH/VAL 為 70% 價值區上下緣；量為 Dukascopy CFD tick 量（非 CME 合約量），bin NQ 5pt／ES 1pt。指標線只顯示、不可拖曳，所有週期同一價位。H1趨勢＝最後完成 H1 的 EMA20/50 狀態（上漲：收盤&gt;EMA20&gt;EMA50 且 EMA20 高於 3 根前；下跌反之；其餘盤整），每根 H1 完成才更新、不用未完成 K 線；是趨勢脈絡濾網，不是進場訊號。<b>SuperTrend(10,3)</b>：跟目前週期，線在價格下方＝多頭、上方＝空頭，收盤穿線才翻向（虛線段是未完成 K 線，僅供參考）。<b>Squeeze</b>：副圖柱＝動能方向（零軸上偏多、下偏空，顏色變淡＝動能衰減），黃點＝波動壓縮中、黃點消失＝釋放，順柱方向判讀。<b>SMC 簡化版</b>：內部結構（5 根擺動）BOS＝順勢突破、CHoCH＝逆勢突破可能反轉；OB＝突破前最後一根反向 K 的區間、FVG＝三根 K 的跳空缺口區，價格回落區內再判讀，收盤穿破區間標失效（不消失）。SMC 顯示範圍預設「最近一段」：只畫最近一次結構突破那一段（自被突破的擺動極值起確認的 OB/FVG＋該次 BOS/CHoCH），可切最近三段／全部，舊段自動隱藏、只是不畫、計算不變。三者都只用回放當下已完成的 K 線確認、切週期依該週期重算（回放/訂單/持倉不重置），是判讀地圖不是進場訊號。<b>均線三刀流 MA20/60/240</b>：跟隨圖表週期的簡單移動平均（收盤價），粉＝MA20、黃＝MA60、青＝MA240，右側標籤為最新值；排列判讀（多頭排列 MA20&gt;MA60&gt;MA240／空頭排列反之／其餘糾結）以最後完成 K 線為準，實線是已完成段、虛線尾是形成中 K 線即時值。H1／M15 已內嵌開場前的前段收盤，MA240 一開場就可用；M1／M5 用前幾日 K 線計算，往回拉到最左邊不足 240 根處線才開始（不補假值）。三刀流回測未過門檻，是判讀參考不是進場訊號。</p>
     <div id="chartWrap"><canvas id="chart"></canvas></div>
     <div class="row">
       <button id="btnPlay">▶ 播放</button>
@@ -238,7 +240,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=17"></script>
-<script src="app.js?v=17"></script>
+<script src="engine.js?v=18"></script>
+<script src="app.js?v=18"></script>
 </body>
 </html>

@@ -906,6 +906,60 @@
              swingHigh: swingHigh, swingLow: swingLow, completed: done,
              lastSwingT: lastSwingT };
   }
+  /* v18 均線三刀流 MA20/60/240: simple MAs of closes, following the
+     chart timeframe. prior = [[tMs, close], ...] completed bucket closes
+     before the first chart candle (embedded per day for H1/M15, whose
+     3-day context alone is < 240 bars; M1/M5 context suffices). Prior
+     entries at/after the first candle time are dropped (overlap dedupe,
+     candle close authoritative). A line exists only where the full
+     window exists — never partial-window. Completed bars never repaint;
+     the forming bar point updates live. Alignment （多頭/空頭/糾結） is
+     judged on the last COMPLETED bar to avoid flicker. Blind-safe:
+     candles contain only context + ticks consumed so far, prior is all
+     before session start. */
+  var MA_PERIODS = [20, 60, 240];
+  function maAlignment(p) {
+    if (!p || p.ma20 == null || p.ma60 == null || p.ma240 == null) return null;
+    if (p.ma20 > p.ma60 && p.ma60 > p.ma240) return 'bull';
+    if (p.ma20 < p.ma60 && p.ma60 < p.ma240) return 'bear';
+    return 'mixed';
+  }
+  function maAlignmentLabel(a) {
+    return a === 'bull' ? '多頭排列' : a === 'bear' ? '空頭排列'
+      : a === 'mixed' ? '糾結' : '暖機中';
+  }
+  function maTriple(candles, stepMs, nowMs, prior) {
+    var closes = [], times = [];
+    var firstT = candles.length ? candles[0].t : Infinity;
+    (prior || []).forEach(function (p) {
+      if (p && p[0] < firstT && isFinite(p[1])) { times.push(p[0]); closes.push(p[1]); }
+    });
+    var priorCount = closes.length;
+    candles.forEach(function (c) { times.push(c.t); closes.push(c.c); });
+    // prefix sums for O(1) window means
+    var pref = [0];
+    for (var i = 0; i < closes.length; i++) pref.push(pref[i] + closes[i]);
+    function maAt(idx, n) {
+      return idx >= n - 1 ? (pref[idx + 1] - pref[idx + 1 - n]) / n : null;
+    }
+    var points = candles.map(function (c, k) {
+      var idx = priorCount + k;
+      return { t: c.t, ma20: maAt(idx, 20), ma60: maAt(idx, 60),
+               ma240: maAt(idx, 240) };
+    });
+    var done = completedCount(candles, stepMs, nowMs);
+    var confirmed = done > 0 ? points[done - 1] : null;
+    var forming = done < candles.length ? points[done] : null;
+    // bars available at the confirmed point (for warmup status)
+    var confirmedBars = priorCount + done;
+    return { points: points, confirmed: confirmed, forming: forming,
+             completed: done, priorCount: priorCount,
+             alignment: maAlignment(confirmed),
+             warmup240: Math.max(0, 240 - confirmedBars),
+             warmup60: Math.max(0, 60 - confirmedBars),
+             warmup20: Math.max(0, 20 - confirmedBars) };
+  }
+
   /* v13 SMC display scope (display-only; computation unchanged).
      One "leg/segment" = one structure break (BOS/CHoCH). A leg starts
      at the broken swing extreme candle (event.swingT): zones confirmed
@@ -969,6 +1023,8 @@
     priceRangeForView: priceRangeForView,
     completedCount: completedCount, superTrend: superTrend,
     squeeze: squeeze, smc: smc,
+    MA_PERIODS: MA_PERIODS, maTriple: maTriple,
+    maAlignment: maAlignment, maAlignmentLabel: maAlignmentLabel,
     parseSmcScopePref: parseSmcScopePref, smcScopeLabel: smcScopeLabel,
     smcScopeFilter: smcScopeFilter,
     SESSION_TYPES: SESSION_TYPES, SEGMENT_ORDER: SEGMENT_ORDER,
