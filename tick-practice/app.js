@@ -1,5 +1,7 @@
 'use strict';
-/* Tick replay practice app v20 (Tradovate-style trade execution lines:
+/* Tick replay practice app v21 (right-click / tap / long-press chart
+   opens buy/sell order menu at clicked price — direction chosen every
+   time, never silently long; v20 Tradovate-style trade execution lines:
    green=profit / red=loss connector from entry to exit point with
    buy/sell markers, open position dashed to current price; v19 drag
    freeze; v18 均線三刀流 MA20/60/240 toggle, follows
@@ -16,7 +18,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '20';
+const VERSION = '21';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -25,7 +27,8 @@ let ctxCandles1m = [], ctxDays = [];
 let sim = null, playing = false, speed = 1;
 const TF_KEY = 'tickPracticeTf';
 let tfMin = [1,5,15,60].includes(+storageGet(TF_KEY)) ? +storageGet(TF_KEY) : 5;
-let simNowMs = 0, lastFrame = null, side = 1, revealed = false, sessionSaved = false;
+let simNowMs = 0, lastFrame = null, revealed = false, sessionSaved = false;
+let orderMenu = null; // {price} frozen at open (v21 buy/sell menu)
 let view = { tMin: -18 * 3600e3, tMax: 15 * 60e3, pMin: 0, pMax: 1, plotW: 1, plotH: 1 };
 let follow = true;
 let crosshair = null; // {x,y}
@@ -226,8 +229,8 @@ function updateDrawHint() {
     ? '趨勢線：已定第一點，再點第二點完成（線會向右延伸）；直接拖已畫的線也可移動。按「游標/下單」取消/結束。'
     : `趨勢線模式：點空白處兩下定兩點（所有週期都看得到）；直接拖已畫的線即可移動（拖端點只移該端）。可連續畫，按「游標/下單」結束。已畫 ${n} 條。`;
   else el.textContent = n
-    ? `游標/下單模式：點空白處掛單；直接拖已畫的線即可移動（拖趨勢線端點只移該端），點線選取後可刪除。已畫 ${n} 條（所有週期顯示）。`
-    : '游標/下單模式：點圖掛單。要畫支撐壓力/趨勢線，選上方「水平線」或「趨勢線」。';
+    ? `游標/下單模式：點空白處、右鍵或長按選買入/賣出掛單；直接拖已畫的線即可移動（拖趨勢線端點只移該端），點線選取後可刪除。已畫 ${n} 條（所有週期顯示）。`
+    : '游標/下單模式：點圖、右鍵或長按選買入或賣出。要畫支撐壓力/趨勢線，選上方「水平線」或「趨勢線」。';
   $('btnDelDrawing').disabled = !selectedDrawing();
   $('btnClearDrawings').disabled = !drawings.length;
 }
@@ -309,6 +312,7 @@ async function newSession(meta) {
   logLine('新的一天（亞盤→歐盤→歐美重疊串聯，全天連續）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始，中午不中斷一路到最後 09:30 ET 美股開盤自動平倉。持倉與掛單跨時段保留。');
 }
 function resetSim() {
+  closeOrderMenu();
   sim = new TickEngine.Sim(session.symbol, {
     riskBudget: +$('riskBudget').value || 200,
     dayRisk,
@@ -796,21 +800,63 @@ function timeAtX(x) { // snap drawing times to whole minutes (clean across TFs)
   return Math.round((view.tMin + x / view.plotW * (view.tMax - view.tMin)) / 60000) * 60000;
 }
 
-/* ---------- click-to-place ---------- */
-function clickPlace(price) {
+/* ---------- click-to-place (v21: buy/sell menu) ---------- */
+function clickPlace(price, sideSign) {
   if (!sim) return;
   sim.riskBudget = +$('riskBudget').value || 200;
   const qty = Math.max(1, Math.floor(+$('qty').value || 1));
+  // choosing from the menu replaces any working order (Tradovate-like)
+  if (sim.orders.length && !sim.position && !sim.locked && !sim.ended) {
+    sim.cancelOrder(sim.orders[0].id);
+    logLine(`[${fmtClock(simNowMs)}] 以新掛單取代原掛單`);
+  }
   const r = sim.placeClickOrder({
-    side, price, qty,
+    side: sideSign, price, qty,
     slPts: +$('slPts').value || 0,
     tpPts: +$('tpPts').value || 0
   });
-  if (!r.ok) { logLine('⚠ ' + r.error); return; }
+  if (!r.ok) { logLine('⚠ ' + r.error); refresh(); return; }
   const o = r.order;
   logLine(`[${fmtClock(simNowMs)}] 圖上掛單：${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} @ ${o.price.toFixed(2)} ×${o.qty}` +
     (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（拖線可改價）');
   refresh();
+}
+/* Why chart orders are currently blocked, or null. Menu still opens so
+   the reason is visible where the user tapped (options disabled). */
+function orderMenuGuard() {
+  if (!sim || sim.lastPrice == null) return '尚無報價，無法掛單';
+  if (sim.locked) return '當日已鎖定停手（' + sim.lockReason + '）';
+  if (sim.ended) return '本日已結束，可重跑或開新的一天';
+  if (sim.position) return '已有持倉，先全部出場再下新單';
+  return null;
+}
+function closeOrderMenu() {
+  orderMenu = null;
+  const m = $('orderMenu'); if (m) m.style.display = 'none';
+}
+/* Open buy/sell menu at chart point p. Price is frozen at open — that
+   frozen price is the order price even if replay keeps running. */
+function openOrderMenu(p) {
+  const m = $('orderMenu'); if (!m || !sim) return;
+  const price = priceAtY(p.y);
+  orderMenu = { price };
+  const last = sim.lastPrice;
+  const sl = +$('slPts').value || 0, tp = +$('tpPts').value || 0;
+  const typeOf = sgn => (sgn > 0 ? price <= last : price >= last) ? '限價' : '觸價';
+  $('orderMenuPrice').textContent =
+    `掛單價 ${price.toFixed(2)}（現價 ${last != null ? last.toFixed(2) : '—'}）`;
+  const guard = orderMenuGuard();
+  $('orderMenuReason').textContent = guard || '';
+  $('orderMenuReason').style.display = guard ? 'block' : 'none';
+  const buy = $('orderMenuBuy'), sell = $('orderMenuSell');
+  buy.innerHTML = `買入${typeOf(1)} @ ${price.toFixed(2)}<small>停損 ${sl} 點 · 停利 ${tp} 點</small>`;
+  sell.innerHTML = `賣出${typeOf(-1)} @ ${price.toFixed(2)}<small>停損 ${sl} 點 · 停利 ${tp} 點</small>`;
+  buy.disabled = !!guard; sell.disabled = !!guard;
+  const cv = $('chart');
+  const wrapW = cv.clientWidth || 390, wrapH = cv.clientHeight || 420;
+  m.style.left = Math.max(8, Math.min(p.x, wrapW - 256)) + 'px';
+  m.style.top = Math.max(8, Math.min(p.y, wrapH - 208)) + 'px';
+  m.style.display = 'block';
 }
 
 /* ---------- UI refresh ---------- */
@@ -831,7 +877,7 @@ function refresh() {
     const o = sim.orders[0];
     $('orderInfo').textContent = `掛單：${o.side > 0 ? '買' : '賣'}${o.type === 'limit' ? '限價' : '觸價'} @ ${o.price.toFixed(2)} ×${o.qty}` +
       (o.sl ? `，停損 ${o.sl.toFixed(2)}` : '') + (o.tp ? `，停利 ${o.tp.toFixed(2)}` : '') + '（拖曳圖上線改價）';
-  } else $('orderInfo').textContent = sim && sim.position ? '持倉中（停損/停利線可拖曳，停損可拖過進場價保本）' : '無掛單 — 點圖表價格位置直接掛單';
+  } else $('orderInfo').textContent = sim && sim.position ? '持倉中（停損/停利線可拖曳，停損可拖過進場價保本）' : '無掛單 — 點圖、右鍵或長按選買入或賣出';
   if (sim) {
     const bs = sim.buttonState();
     $('btnBuyMkt').disabled = !bs.canBuy;
@@ -953,7 +999,7 @@ function bind() {
     updateIndUI(); draw();
   });
   const setTool = t => {
-    tool = t; pendingTrend = null;
+    tool = t; pendingTrend = null; closeOrderMenu();
     document.querySelectorAll('.tool').forEach(x => x.classList.toggle('active', x.dataset.tool === t));
     updateDrawHint(); draw();
   };
@@ -1012,17 +1058,10 @@ function bind() {
     if (follow) jumpToNow();
   };
   $('btnNow').onclick = jumpToNow;
-  const setSide = s => {
-    side = s;
-    $('modeBuy').classList.toggle('active', s > 0);
-    $('modeSell').classList.toggle('active', s < 0);
-    $('modeHint').textContent = s > 0
-      ? '點擊掛單模式：買進 — 點現價下方＝買限價，點上方＝買觸價'
-      : '點擊掛單模式：賣出 — 點現價上方＝賣限價，點下方＝賣觸價';
-  };
-  $('modeBuy').onclick = () => setSide(1);
-  $('modeSell').onclick = () => setSide(-1);
-  setSide(1);
+  $('modeHint').textContent = '掛限價/觸價單：點圖、右鍵或長按圖表價格位置，選買入或賣出（買：現價下=限價、上=觸價；賣：現價上=限價、下=觸價）';
+  $('orderMenuBuy').onclick = () => { if (orderMenu) { const pr = orderMenu.price; closeOrderMenu(); clickPlace(pr, 1); } };
+  $('orderMenuSell').onclick = () => { if (orderMenu) { const pr = orderMenu.price; closeOrderMenu(); clickPlace(pr, -1); } };
+  $('orderMenuCancel').onclick = () => closeOrderMenu();
   $('slPts').oninput = () => {
     const sl = +$('slPts').value || 0;
     if (sl > 0) $('tpPts').value = sl * 2;
@@ -1058,7 +1097,6 @@ function bind() {
   };
   const marketEntry = sideSign => {
     if (!sim) return;
-    setSide(sideSign); // also sets click-placement mode to this side
     sim.riskBudget = +$('riskBudget').value || 200;
     const before = sim.events.length;
     const r = sim.placeMarketBracket(sideSign,
@@ -1120,7 +1158,7 @@ function bind() {
       }
     } else {
       selectedDrawingId = null; updateDrawHint();
-      clickPlace(priceAtY(p.y));
+      openOrderMenu(p); // v21: choose 買入/賣出 every time, never silently long
     }
   };
   // finish an interrupted drawing drag (pinch/cancel): keep + persist a
@@ -1131,12 +1169,21 @@ function bind() {
     if (d && !gesture.moved) Object.assign(d, JSON.parse(JSON.stringify(gesture.orig)));
     if (gesture.moved) { saveDrawings(); updateDrawHint(); }
   };
-  cv.addEventListener('pointerdown', e => {
+  cv.addEventListener('contextmenu', e => {
+    e.preventDefault(); // Tradovate-like: right-click = buy/sell menu
+    if (tool !== 'cursor') return;
     const p = posOf(e);
+    if (p.x <= view.plotW && p.y <= view.plotH) openOrderMenu(p);
+  });
+  cv.addEventListener('pointerdown', e => {
+    if (e.button === 2) return; // right-click handled by contextmenu
+    const p = posOf(e);
+    if (orderMenu) { closeOrderMenu(); return; } // tap outside closes, consumed
     pointers.set(e.pointerId, p);
     cv.setPointerCapture(e.pointerId);
     if (pointers.size === 2) {
       settleDrawingGesture(); dragFreeze = null;
+      if (gesture && gesture.longPressTimer) clearTimeout(gesture.longPressTimer);
       const [a, b] = [...pointers.values()];
       gesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), span: view.tMax - view.tMin, midT: view.tMin + ((a.x + b.x) / 2) / view.plotW * (view.tMax - view.tMin) };
       return;
@@ -1168,6 +1215,16 @@ function bind() {
       draw(); return;
     }
     gesture = { kind: 'pan', startX: p.x, startY: p.y, tMin: view.tMin, tMax: view.tMax, moved: false };
+    // touch long-press (~500ms, no move) opens the same buy/sell menu
+    if (tool === 'cursor' && p.x <= view.plotW && p.y <= view.plotH) {
+      const g = gesture;
+      g.longPressTimer = setTimeout(() => {
+        if (gesture === g && !g.moved && pointers.size === 1) {
+          g.longPressed = true;
+          openOrderMenu({ x: g.startX, y: g.startY });
+        }
+      }, 500);
+    }
   });
   cv.addEventListener('pointermove', e => {
     const p = posOf(e);
@@ -1214,7 +1271,10 @@ function bind() {
     }
     if (gesture.kind === 'pan') {
       const dx = p.x - gesture.startX;
-      if (Math.abs(dx) > 6 || Math.abs(p.y - gesture.startY) > 6) gesture.moved = true;
+      if (Math.abs(dx) > 6 || Math.abs(p.y - gesture.startY) > 6) {
+        gesture.moved = true;
+        if (gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
+      }
       if (gesture.moved) {
         const dt = -dx / view.plotW * (gesture.tMax - gesture.tMin);
         view.tMin = gesture.tMin + dt; view.tMax = gesture.tMax + dt;
@@ -1226,6 +1286,7 @@ function bind() {
   const endPointer = e => {
     const p = posOf(e);
     pointers.delete(e.pointerId);
+    if (gesture && gesture.longPressTimer) { clearTimeout(gesture.longPressTimer); gesture.longPressTimer = null; }
     if (!gesture) return;
     if (gesture.kind === 'drawing') {
       if (gesture.moved) {
@@ -1243,11 +1304,11 @@ function bind() {
         else draw();
       }
     }
-    if (gesture.kind === 'pan' && !gesture.moved && p.x <= view.plotW && p.y <= view.plotH) tapAction(p);
+    if (gesture.kind === 'pan' && !gesture.moved && !gesture.longPressed && p.x <= view.plotW && p.y <= view.plotH) tapAction(p);
     if (pointers.size === 0) { gesture = null; if (dragFreeze) { dragFreeze = null; refresh(); } }
   };
   cv.addEventListener('pointerup', endPointer);
-  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); settleDrawingGesture(); if (!pointers.size) { gesture = null; dragFreeze = null; } draw(); });
+  cv.addEventListener('pointercancel', e => { pointers.delete(e.pointerId); if (gesture && gesture.longPressTimer) clearTimeout(gesture.longPressTimer); settleDrawingGesture(); if (!pointers.size) { gesture = null; dragFreeze = null; } draw(); });
   cv.addEventListener('pointerleave', () => { crosshair = null; draw(); });
   cv.addEventListener('wheel', e => {
     e.preventDefault();
@@ -1256,13 +1317,21 @@ function bind() {
     zoomAt(e.deltaY > 0 ? 1.2 : 0.83, centerT);
   }, { passive: false });
   window.addEventListener('resize', draw);
+  if (typeof document.addEventListener === 'function')
+    document.addEventListener('pointerdown', e => {
+      if (!orderMenu) return;
+      const t = e.target;
+      if (t && typeof t.closest === 'function' && t.closest('#orderMenu')) return;
+      if (t === cv) return; // canvas handler closes (and consumes) itself
+      closeOrderMenu();
+    });
   window.addEventListener('keydown', e => {
     if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawing() &&
         !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) {
       drawings = drawings.filter(x => x.id !== selectedDrawingId);
       selectedDrawingId = null; saveDrawings(); updateDrawHint(); draw();
     }
-    if (e.key === 'Escape') setTool('cursor');
+    if (e.key === 'Escape') { if (orderMenu) closeOrderMenu(); else setTool('cursor'); }
   });
 }
 

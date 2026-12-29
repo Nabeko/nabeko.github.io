@@ -366,7 +366,7 @@
     if (this.lastPrice == null) return { canBuy: false, canSell: false, canFlatten: false, hint: '尚無報價' };
     if (this.position) return { canBuy: false, canSell: false, canFlatten: true, hint: '持倉中：買入/賣出停用（不加碼、不反手），要離場按「全部出場」；停損/停利線可直接拖曳' };
     if (this.orders.length) return { canBuy: true, canSell: true, canFlatten: true, hint: '有掛單中：按買入/賣出會先取消掛單再市價進場；「全部出場」只取消掛單' };
-    return { canBuy: true, canSell: true, canFlatten: false, hint: '買入/賣出＝立即市價進場並自動掛停損停利；或點圖表價格位置掛限價/觸價單' };
+    return { canBuy: true, canSell: true, canFlatten: false, hint: '買入/賣出＝立即市價進場並自動掛停損停利；或點圖／右鍵／長按選買入或賣出掛限價/觸價單' };
   };
 
   /* Tradovate-like click placement: type inferred from side vs last price.
