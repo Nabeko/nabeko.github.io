@@ -23,7 +23,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '27';
+const VERSION = '28';
 /* reveal is base64 of UTF-8 text ("NQ 2025-11-20 三時段串聯"); atob alone
    yields a Latin-1 byte string -> Chinese mojibake. Decode bytes as UTF-8. */
 function decodeReveal(b64) {
@@ -44,6 +44,10 @@ let simNowMs = 0, lastFrame = null, revealed = false, sessionSaved = false;
 const MARKET_KEY = 'tickPracticeMarket';
 let marketPref = TickEngine.parseMarketPref(storageGet(MARKET_KEY));
 let orderMenu = null; // {price} frozen at open (v21 buy/sell menu)
+/* v28 hover/focus preview bracket (engine.previewBracket result) —
+   display only: never enters sim/orders/PnL/log, excluded from y
+   auto-scale and grab targets, cleared on leave/close/place. */
+let orderPreview = null;
 /* v22 trade-line tooltip: {key, x, y, pinned, tMs, price} — hover
    (desktop, follows cursor) or tap-pinned (mobile, anchored in data
    coords so it follows the segment). Info lives here, not on chart. */
@@ -945,6 +949,41 @@ function draw() {
       ctx.fillStyle = '#0d1117'; ctx.fillText('↕', 6, y + 4);
     }
   }
+  // v28 order-menu hover preview: dashed semi-transparent bracket
+  // (entry/SL/TP) exactly as clicking would place it; labels clamped
+  // to plot edge with ▲▼ when off-scale; not in auto-scale (extra
+  // above only takes real order lines), never a grab target.
+  if (orderPreview) {
+    const pv = orderPreview;
+    const pvLines = [
+      { price: pv.price, color: '#58a6ff',
+        label: `預覽 ${pv.side > 0 ? '買入' : '賣出'}${pv.type === 'limit' ? '限價' : '觸價'} @ ${pv.price.toFixed(2)} ×${pv.qty}` }
+    ];
+    if (pv.sl != null) pvLines.push({ price: pv.sl, color: '#f85149',
+      label: `預覽 停損 @ ${pv.sl.toFixed(2)} −US$${pv.riskUsd.toFixed(0)}` });
+    if (pv.tp != null) pvLines.push({ price: pv.tp, color: '#3fb950',
+      label: `預覽 停利 @ ${pv.tp.toFixed(2)} +US$${pv.rewardUsd.toFixed(0)}` });
+    ctx.font = 'bold 11.5px sans-serif';
+    ctx.globalAlpha = 0.8;
+    for (const L of pvLines) {
+      const y = Y(L.price);
+      if (y >= 0 && y <= plotH) {
+        ctx.strokeStyle = L.color; ctx.lineWidth = 1.8; ctx.setLineDash([7, 5]);
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke();
+        ctx.setLineDash([]); ctx.lineWidth = 1;
+      }
+      const arrow = y < 10 ? '▲' : y > plotH - 10 ? '▼' : '';
+      const lab = arrow + L.label;
+      const ly = Math.max(10, Math.min(plotH - 10, y));
+      const tw = ctx.measureText(lab).width + 12;
+      ctx.fillStyle = '#161b22';
+      ctx.beginPath(); ctx.roundRect(Math.max(2, plotW - tw - 4), ly - 10, tw, 20, 4); ctx.fill();
+      ctx.strokeStyle = L.color; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = L.color;
+      ctx.fillText(lab, Math.max(8, plotW - tw + 2), ly + 4);
+    }
+    ctx.globalAlpha = 1;
+  }
   ctx.font = '11px sans-serif';
   // crosshair
   if (crosshair && crosshair.x <= plotW && crosshair.y <= plotH) {
@@ -999,8 +1038,29 @@ function orderMenuGuard() {
   if (sim.position) return '已有持倉，先全部出場再下新單';
   return null;
 }
+function clearOrderPreview() {
+  if (!orderPreview) return;
+  orderPreview = null;
+  if (session && sim) draw();
+}
+/* v28: hover/focus on 買入/賣出 previews the exact bracket a click
+   would place (same frozen price, sl/tp inputs, qty input). Guarded
+   states (position/day-lock/ended/no quote) never preview. */
+function showOrderPreview(sideSign) {
+  if (!orderMenu || !sim || !session || orderMenuGuard()) {
+    clearOrderPreview(); return;
+  }
+  orderPreview = TickEngine.previewBracket({
+    side: sideSign, price: orderMenu.price, lastPrice: sim.lastPrice,
+    slPts: +$('slPts').value || 0, tpPts: +$('tpPts').value || 0,
+    qty: Math.max(1, Math.floor(+$('qty').value || 1)),
+    symbol: session.symbol
+  });
+  draw();
+}
 function closeOrderMenu() {
   orderMenu = null;
+  clearOrderPreview();
   const m = $('orderMenu'); if (m) m.style.display = 'none';
 }
 /* Open buy/sell menu at chart point p. Price is frozen at open — that
@@ -1010,6 +1070,7 @@ function openOrderMenu(p) {
   hideTradeTip();
   const price = priceAtY(p.y);
   orderMenu = { price };
+  orderPreview = null; // preview only on hover/focus of an option
   const last = sim.lastPrice;
   const sl = +$('slPts').value || 0, tp = +$('tpPts').value || 0;
   const typeOf = sgn => (sgn > 0 ? price <= last : price >= last) ? '限價' : '觸價';
@@ -1258,6 +1319,16 @@ function bind() {
   $('orderMenuBuy').onclick = () => { if (orderMenu) { const pr = orderMenu.price; closeOrderMenu(); clickPlace(pr, 1); } };
   $('orderMenuSell').onclick = () => { if (orderMenu) { const pr = orderMenu.price; closeOrderMenu(); clickPlace(pr, -1); } };
   $('orderMenuCancel').onclick = () => closeOrderMenu();
+  // v28 hover/focus preview (desktop; touch tap places directly as
+  // before — no touch handler, so tap placement is never delayed)
+  for (const [id, sgn] of [['orderMenuBuy', 1], ['orderMenuSell', -1]]) {
+    const btn = $(id);
+    btn.addEventListener('mouseenter', () => showOrderPreview(sgn));
+    btn.addEventListener('mouseleave', clearOrderPreview);
+    btn.addEventListener('focus', () => showOrderPreview(sgn));
+    btn.addEventListener('blur', clearOrderPreview);
+  }
+  $('orderMenu').addEventListener('mouseleave', clearOrderPreview);
   $('slPts').oninput = () => {
     const sl = +$('slPts').value || 0;
     if (sl > 0) $('tpPts').value = sl * 2;

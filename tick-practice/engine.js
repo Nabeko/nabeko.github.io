@@ -391,6 +391,26 @@
     if (side > 0) return price <= lastPrice ? 'limit' : 'stop';
     return price >= lastPrice ? 'limit' : 'stop';
   }
+  /* v28 hover preview of the click bracket: EXACTLY what
+     placeClickOrder would place (same type inference, same SL/TP
+     offsets) without touching sim state. Returns null when the
+     inputs could not place an order. */
+  function previewBracket(o) {
+    if (!o || (o.side !== 1 && o.side !== -1)) return null;
+    if (!(o.price > 0) || o.lastPrice == null) return null;
+    var spec = SPECS[o.symbol]; if (!spec) return null;
+    var slPts = o.slPts > 0 ? o.slPts : 0;
+    var tpPts = o.tpPts > 0 ? o.tpPts : 0;
+    var qty = Math.max(1, Math.floor(o.qty || 1));
+    return {
+      side: o.side, type: clickOrderType(o.side, o.price, o.lastPrice),
+      price: o.price, qty: qty,
+      sl: slPts ? o.price - o.side * slPts : null,
+      tp: tpPts ? o.price + o.side * tpPts : null,
+      riskUsd: slPts * spec.dollarPerPt * qty,
+      rewardUsd: tpPts * spec.dollarPerPt * qty
+    };
+  }
   Sim.prototype.placeClickOrder = function (o) {
     if (this.lastPrice == null) return { ok: false, error: '尚無報價' };
     if (!(o.price > 0)) return { ok: false, error: '掛單價不正確' };
@@ -1229,6 +1249,7 @@
 
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
+    previewBracket: previewBracket,
     MARKET_FILTERS: MARKET_FILTERS, parseMarketPref: parseMarketPref,
     marketPool: marketPool, pickSession: pickSession,
     VWAP_SLOPE_MS: VWAP_SLOPE_MS, vwapPrefix: vwapPrefix,
