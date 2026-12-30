@@ -88,6 +88,7 @@ const VWAP_KEY = 'tickPracticeShowVwap';
 let showVWAP = TickEngine.parseBoolPref(storageGet(VWAP_KEY), false);
 let vwapPref = null; // Float64Array prefix sums of tick prices
 const VWAP_COLOR = '#c792ea';
+const PRIOR_VWAP_COLOR = '#e2c6ff'; // v25 prior-day VWAP dashed line
 /* v20 成交線 (trade execution lines): default ON, persisted */
 const TRADE_LINE_KEY = 'tickPracticeShowTradeLines';
 let showTradeLines = TickEngine.parseBoolPref(storageGet(TRADE_LINE_KEY), true);
@@ -155,7 +156,8 @@ function updateIndUI(cs) {
   if(showDevVP) parts.push(TickEngine.devVpStatusText(
     TickEngine.devVpStatus(syncDevVp(), sim ? sim.lastPrice : null)));
   if(showVWAP) parts.push(TickEngine.vwapStatusText(
-    TickEngine.vwapStatus(vwapPref, ticks, cursor, simNowMs, sim ? sim.lastPrice : null)));
+    TickEngine.vwapStatus(vwapPref, ticks, cursor, simNowMs, sim ? sim.lastPrice : null),
+    session && session.priorVwap ? session.priorVwap.value : null));
   if(ind && ind.ma){ const c=ind.ma.confirmed;
     const v=(x)=>x==null?'暖機中':x.toFixed(2);
     parts.push(c?`三刀流 ${TickEngine.maAlignmentLabel(ind.ma.alignment)}・MA20 ${v(c.ma20)}・MA60 ${v(c.ma60)}・MA240 ${v(c.ma240)}`+
@@ -660,6 +662,35 @@ function draw() {
   // only ticks already replayed (future part never drawn), same line at
   // every TF, excluded from y auto-scale, clipped, right-edge label
   // with ▲▼ when off-screen. Downsampled to the visible window.
+  // v25 prior-day VWAP: fixed dashed horizontal line (prior US regular
+  // session, same window as 前日POC), shown with the VWAP toggle,
+  // display-only, excluded from auto-scale, ▲▼ axis tag when off-screen
+  if (showVWAP && session && session.priorVwap && isFinite(session.priorVwap.value)) {
+    const pv = session.priorVwap.value, y = Y(pv);
+    if (y >= 0 && y <= plotH) {
+      ctx.strokeStyle = PRIOR_VWAP_COLOR; ctx.lineWidth = 1.6;
+      ctx.setLineDash([8, 5]);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(plotW, y); ctx.stroke();
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+    }
+    { // label always visible, clamped to edge with ▲▼ when off-screen
+      const arrow = y < 10 ? '▲' : y > plotH - 10 ? '▼' : '';
+      const lab = arrow + '前日VWAP ' + pv.toFixed(2);
+      const ly = Math.max(10, Math.min(plotH - 10, y));
+      ctx.font = 'bold 11px sans-serif';
+      const tw = ctx.measureText(lab).width + 12;
+      ctx.fillStyle = '#2a1a3e';
+      ctx.beginPath(); ctx.roundRect(plotW - tw - 2, ly - 10, tw, 20, 4); ctx.fill();
+      ctx.strokeStyle = PRIOR_VWAP_COLOR; ctx.stroke();
+      ctx.fillStyle = PRIOR_VWAP_COLOR; ctx.fillText(lab, plotW - tw + 4, ly + 4);
+      ctx.font = '11px sans-serif';
+    }
+    const ty = Math.max(9, Math.min(plotH - 9, y));
+    const arrow = y < 0 ? '▲' : y > plotH ? '▼' : '';
+    ctx.fillStyle = '#2a1a3e';
+    ctx.fillRect(plotW + 1, ty - 9, axisW - 2, 18);
+    ctx.fillStyle = PRIOR_VWAP_COLOR; ctx.fillText(arrow + pv.toFixed(2), plotW + 6, ty + 4);
+  }
   if (showVWAP && vwapPref) {
     const pts = TickEngine.vwapSeries(vwapPref, ticks, cursor, simNowMs,
       view.tMin, view.tMax, Math.max(50, Math.floor(plotW / 2)));
@@ -1162,6 +1193,19 @@ function bind() {
   indChip('chipSMC',()=>showSMC,v=>showSMC=v,SMC_KEY);
   indChip('chipMA',()=>showMA,v=>showMA=v,MA_KEY);
   indChip('chipVWAP',()=>showVWAP,v=>showVWAP=v,VWAP_KEY);
+  // v25 collapsible indicator explanations (default collapsed)
+  const helpBtn = $('btnIndHelp'), helpPanel = $('indHelp');
+  const setHelp = open => {
+    if (helpPanel) helpPanel.style.display = open ? '' : 'none';
+    if (helpBtn) { helpBtn.classList.toggle('active', open);
+      helpBtn.textContent = open ? '說明 ▲' : '說明 ▼';
+      helpBtn.setAttribute('aria-expanded', open ? 'true' : 'false'); }
+  };
+  if (helpBtn) helpBtn.onclick = () =>
+    setHelp(!helpPanel || helpPanel.style.display === 'none');
+  const helpClose = $('btnIndHelpClose');
+  if (helpClose) helpClose.onclick = () => setHelp(false);
+  setHelp(false);
   indChip('chipDevVp',()=>showDevVP,v=>showDevVP=v,DEVVP_KEY);
   $('chipTradeLines').onclick = () => {
     showTradeLines = !showTradeLines;
@@ -1488,7 +1532,11 @@ function bind() {
       drawings = drawings.filter(x => x.id !== selectedDrawingId);
       selectedDrawingId = null; saveDrawings(); updateDrawHint(); draw();
     }
-    if (e.key === 'Escape') { if (orderMenu) closeOrderMenu(); else if (tradeTip) { hideTradeTip(); draw(); } else setTool('cursor'); }
+    if (e.key === 'Escape') { const hp = $('indHelp');
+      if (orderMenu) closeOrderMenu();
+      else if (hp && hp.style.display !== 'none') { hp.style.display = 'none';
+        const hb = $('btnIndHelp'); if (hb) { hb.classList.remove('active'); hb.textContent = '說明 ▼'; } }
+      else if (tradeTip) { hideTradeTip(); draw(); } else setTool('cursor'); }
   });
 }
 

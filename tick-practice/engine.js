@@ -1099,14 +1099,26 @@
       dist: dist,
       sideLabel: dist == null ? '' : dist > 0 ? '上' : dist < 0 ? '下' : '貼齊' };
   }
-  function vwapStatusText(st) {
-    if (!st) return 'VWAP 尚無 tick（按播放後開始累計）';
+  /* v25 prior-day VWAP relation (annotation): today session VWAP vs
+     the fixed prior-US-session VWAP horizontal line. */
+  function vwapRelationText(cur, prior) {
+    if (cur == null || prior == null || !isFinite(prior)) return '';
+    var d = cur - prior;
+    if (d === 0) return '今日VWAP 貼齊前日VWAP ' + prior.toFixed(2);
+    return '今日VWAP 在前日VWAP ' + prior.toFixed(2) + ' ' +
+      (d > 0 ? '上方 +' : '下方 ') + d.toFixed(2) + 'pt';
+  }
+  function vwapStatusText(st, prior) {
+    if (!st) return 'VWAP 尚無 tick（按播放後開始累計）' +
+      (prior != null && isFinite(prior) ? '・前日VWAP ' + prior.toFixed(2) : '');
     var mins = Math.round(st.slopeMs / 60000);
+    var rel = vwapRelationText(st.value, prior);
     return 'VWAP ' + st.value.toFixed(2) +
       '・價在 VWAP ' + (st.sideLabel === '貼齊' ? '貼齊' : st.sideLabel + '方') +
       (st.dist == null ? '' : '（距 ' + Math.abs(st.dist).toFixed(2) + 'pt）') +
       '・斜率' + st.slopeLabel + '（vs ' + mins + ' 分鐘前 ' +
-      (st.slope >= 0 ? '+' : '') + st.slope.toFixed(2) + 'pt）';
+      (st.slope >= 0 ? '+' : '') + st.slope.toFixed(2) + 'pt）' +
+      (rel ? '・' + rel : '');
   }
 
   /* v24 developing (today-so-far) volume profile: POC/VAH/VAL from
@@ -1204,6 +1216,7 @@
     VWAP_SLOPE_MS: VWAP_SLOPE_MS, vwapPrefix: vwapPrefix,
     vwapCountAt: vwapCountAt, vwapAt: vwapAt, vwapSeries: vwapSeries,
     vwapStatus: vwapStatus, vwapStatusText: vwapStatusText,
+    vwapRelationText: vwapRelationText,
     devVpBin: devVpBin, createDevVp: createDevVp, devVpReset: devVpReset,
     devVpAdd: devVpAdd, devVpSync: devVpSync, devVpValue: devVpValue,
     devVpLines: devVpLines, devVpStatus: devVpStatus,
