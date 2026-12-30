@@ -23,7 +23,15 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '26';
+const VERSION = '27';
+/* reveal is base64 of UTF-8 text ("NQ 2025-11-20 三時段串聯"); atob alone
+   yields a Latin-1 byte string -> Chinese mojibake. Decode bytes as UTF-8. */
+function decodeReveal(b64) {
+  try {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch { try { return atob(b64); } catch { return ''; } }
+}
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -1084,7 +1092,7 @@ function finishSession() {
   hist.push({
     at: new Date().toISOString(), symbol: session.symbol,
     sessionType: 'chain',
-    reveal: revealed ? atob(session.reveal) : null,
+    reveal: revealed ? decodeReveal(session.reveal) : null,
     trades: sim.trades, realizedUsd: sim.realizedUsd, totalR,
     drawings: JSON.parse(TickEngine.serializeDrawings(drawings)),
     dayRiskSettings: { ...dayRisk },
@@ -1192,8 +1200,8 @@ function bind() {
     applyMarket();
     newSession().catch(e => showLoadError(loadStage, e));
   });
-  $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
-  $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
+  $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? decodeReveal(session.reveal) : ''; };
+  $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = decodeReveal(session.reveal); updateVpChips(); draw(); };
   updateVpChips();
   $('chipPoc').onclick = () => { showPoc = !showPoc; localStorage.setItem(POC_KEY, showPoc ? '1' : '0'); updateVpChips(); draw(); };
   $('chipVa').onclick = () => { showVa = !showVa; localStorage.setItem(VA_KEY, showVa ? '1' : '0'); updateVpChips(); draw(); };
