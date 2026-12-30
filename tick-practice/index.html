@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tick 掛單練習｜NQ/ES 亞盤→歐盤→歐美重疊一日串聯回放</title>
+<title>Tick 掛單練習｜NQ/ES/XAUUSD 亞盤→歐盤→歐美重疊一日串聯回放</title>
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;
 --green:#3fb950;--red:#f85149;--blue:#58a6ff;--amber:#d29922}
@@ -58,6 +58,9 @@ td:first-child,th:first-child{text-align:left}
 #orderMenuSell{background:#b62324;border:2px solid var(--red);color:#fff}
 #orderMenuCancel{background:#21262d;border:1px solid var(--border);color:var(--muted);min-height:44px;font-size:14px}
 #tradeTip{position:absolute;z-index:15;pointer-events:none;max-width:300px;background:#161b22;border:1.5px solid var(--green);border-radius:8px;padding:6px 10px;font-size:13px;font-weight:700;white-space:nowrap;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+#mktRow{display:flex;gap:6px;align-items:center;margin:0 0 6px;flex-wrap:wrap}
+#mktRow .lbl{color:var(--muted);font-size:12.5px}
+#mktRow button{flex:1;min-height:40px;font-size:15px;font-weight:700;border-radius:8px}
 #tfRow{display:flex;gap:6px;align-items:center;margin:0 0 6px}
 #tfRow .lbl{color:var(--muted);font-size:12.5px}
 #tfRow button{flex:1;min-height:40px;font-size:16px;font-weight:700;border-radius:8px}
@@ -145,6 +148,13 @@ td:first-child,th:first-child{text-align:left}
       <span class="lbl">掛限價/觸價單：<b>點圖、右鍵或長按</b>圖表價格位置，選買入或賣出</span>
     </div>
     <p id="orderHint"></p>
+    <div id="mktRow">
+      <span class="lbl">市場</span>
+      <button data-market="all" class="mkt">全部</button>
+      <button data-market="NQ" class="mkt">NQ</button>
+      <button data-market="ES" class="mkt">ES</button>
+      <button data-market="XAUUSD" class="mkt">XAUUSD</button>
+    </div>
     <div id="tfRow">
       <span class="lbl">週期</span>
       <button data-tf="1" class="tf">M1</button>
@@ -187,7 +197,7 @@ td:first-child,th:first-child{text-align:left}
     <p id="indInfo"></p>
         <div id="indHelp" style="display:none">
       <div class="indHelpHead"><b>指標說明</b><button id="btnIndHelpClose" aria-label="關閉說明">✕ 關閉</button></div>
-      <p><b>前日POC／VAH／VAL</b>：前日POC＝前一美股正規盤 09:30–16:00 ET 的量價分布最高量價位，VAH/VAL 為 70% 價值區上下緣；量為 Dukascopy CFD tick 量（非 CME 合約量），bin NQ 5pt／ES 1pt。指標線只顯示、不可拖曳，所有週期同一價位。</p>
+      <p><b>前日POC／VAH／VAL</b>：前日POC＝前一美股正規盤 09:30–16:00 ET 的量價分布最高量價位，VAH/VAL 為 70% 價值區上下緣；量為 Dukascopy CFD tick 量（非 CME 合約量），bin NQ 5pt／ES 1pt／XAUUSD 1pt。指標線只顯示、不可拖曳，所有週期同一價位。</p>
       <p><b>H1趨勢</b>：H1趨勢＝最後完成 H1 的 EMA20/50 狀態（上漲：收盤&gt;EMA20&gt;EMA50 且 EMA20 高於 3 根前；下跌反之；其餘盤整），每根 H1 完成才更新、不用未完成 K 線；是趨勢脈絡濾網，不是進場訊號。</p>
       <p><b>SuperTrend(10,3)</b>：跟目前週期，線在價格下方＝多頭、上方＝空頭，收盤穿線才翻向（虛線段是未完成 K 線，僅供參考）。</p>
       <p><b>Squeeze</b>：副圖柱＝動能方向（零軸上偏多、下偏空，顏色變淡＝動能衰減），黃點＝波動壓縮中、黃點消失＝釋放，順柱方向判讀。</p>
@@ -195,7 +205,7 @@ td:first-child,th:first-child{text-align:left}
       <p><b>均線三刀流 MA20/60/240</b>：跟隨圖表週期的簡單移動平均（收盤價），粉＝MA20、黃＝MA60、青＝MA240，右側標籤為最新值；排列判讀（多頭排列 MA20&gt;MA60&gt;MA240／空頭排列反之／其餘糾結）以最後完成 K 線為準，實線是已完成段、虛線尾是形成中 K 線即時值。H1／M15 已內嵌開場前的前段收盤，MA240 一開場就可用；M1／M5 用前幾日 K 線計算，往回拉到最左邊不足 240 根處線才開始（不補假值）。三刀流回測未過門檻，是判讀參考不是進場訊號。</p>
       <p><b>成交線</b>：每筆已平倉交易以直線連結買賣點（進場點→出場點，▲買／▼賣小標記），綠色＝盈利、紅色＝虧損、灰色＝打平；持倉中以虛線連結進場點到現價，顏色隨浮動損益即時變化。圖上只留線與買賣點、不掛文字遮 K 棒：游標移到成交線上（手機點一下線或買賣點）才顯示該筆進出場價、損益與 R，移開或點其他處即隱藏。成交線不可拖曳，所有週期同一位置。</p>
       <p><b>VWAP</b>：當日 VWAP（紫實線）自台北 08:00（亞盤開始）起算，只累計回放當下已走過的 tick，未來段不畫；回放 tick 無成交量，以 tick 數加權代理量（每個 tick 權重 1，非 CME 真量）。<b>前日VWAP</b>（淺紫虛線）＝前一美股正規盤 09:30–16:00 ET 的 VWAP（與前日 POC 同一窗），固定不動，用 1 分鐘 K 的 CFD tick 量加權典型價（H+L+C）/3（代理量，非 CME 真量，與當日 tick 數加權略有差異）；早盤當日 VWAP 累積還少時先看這條錨。VWAP 開關同時控制兩條線；狀態列顯示價在當日 VWAP 上/下方、距離、斜率（vs 30 分鐘前），以及今日 VWAP 在前日 VWAP 上/下方幾點；所有週期同一條線。是判讀參考地圖、不是進場訊號（VWAP Bounce 回測未過門檻）。</p>
-      <p><b>今日VP</b>：今日目前（developing）POC/VAH/VAL，自台北 08:00 起算、隨回放即時重算，只累計已回放 tick（不偷看未來，POC 盤中會移動、是當下快照不是全天定值）；量為 tick 數代理量（每 tick 權重 1，非 CME 真量），bin NQ 5pt／ES 1pt，POC 為最高量 bin 中心、VAH/VAL 為 70% 價值區上下緣。青綠線＋右側標籤，狀態列顯示價在價值區內／上／下；所有週期同一價位、不可拖曳。與前日 POC/VAH/VAL 分開開關。是位置地圖、不是進場訊號。</p>
+      <p><b>今日VP</b>：今日目前（developing）POC/VAH/VAL，自台北 08:00 起算、隨回放即時重算，只累計已回放 tick（不偷看未來，POC 盤中會移動、是當下快照不是全天定值）；量為 tick 數代理量（每 tick 權重 1，非 CME 真量），bin NQ 5pt／ES 1pt／XAUUSD 1pt，POC 為最高量 bin 中心、VAH/VAL 為 70% 價值區上下緣。青綠線＋右側標籤，狀態列顯示價在價值區內／上／下；所有週期同一價位、不可拖曳。與前日 POC/VAH/VAL 分開開關。是位置地圖、不是進場訊號。</p>
     </div>
     <div id="chartWrap"><canvas id="chart"></canvas>
       <div id="tradeTip" style="display:none"></div>
@@ -233,7 +243,7 @@ td:first-child,th:first-child{text-align:left}
       <span id="revealInfo" class="muted"></span>
     </div>
     <p class="note">操作（像 Tradovate）：圖表上方<b>買入／賣出</b>立即市價進場、<b>全部出場</b>平倉＋取消掛單；<b>點圖、右鍵或長按圖表價格位置</b>會跳出買入／賣出選單（單型自動判斷），選好掛單、停損／停利線同時出現在圖上；<b>拖曳</b>進場線移動掛單（停損停利跟著移），停損／停利線也可單獨拖，成交後仍可拖（停損可拖過進場價保本）。<b>拖曳圖表空白處</b>左右平移看前幾日 K 線，滾輪／雙指縮放。<b>畫線</b>：水平線點一下定價、趨勢線點兩下定兩點，線會顯示在所有週期（M1/M5/M15/H1 同一位置）；畫好後<b>直接拖線即可移動</b>（不用切模式，拖趨勢線端點只移該端），點線選取後可刪除，刪除選取／清除全部在畫線列；畫線不影響圖表縮放，線在目前價格範圍外時右側標籤以▲▼指示方向，切週期自動回到該週期預設範圍，檢視亂掉按「重置檢視」。三時段串成同一天、全天連續回放：亞盤 08:00 台北一路經午間接到歐盤、再接歐美重疊，中間不跳過任何時段（持倉與掛單跨段保留，成交照一般規則），最後 09:30 ET 美股開盤自動平倉並取消掛單；日停損／日獲利鎖定跨全日計算。</p>
-    <p class="note">一日串聯（盲測回放，日期隱藏）：同一市場、同一天<b>全天連續</b>，08:00 台北 → 美股開盤不中斷——<b>亞盤</b> 08:00 台北→07:30 London（含午間，冬令至台北 15:30／夏令至 14:30）→ <b>歐盤</b> 07:30–11:00 London → <b>歐美重疊＋美盤前</b> 06:00–09:30 ET（結束於美股開盤，含 08:30 ET 數據公布時段），三段無縫相接、沒有跳過的時段。共 24 天（NQ/ES 各 12 天，2023–2026）。場次池有偏誤：日期優先沿用先前場次與已快取 tick 時段，並以 1 分鐘資料的覆蓋、波動與量篩選、避開主要假日與夏令切換週，並非完全隨機抽樣；只供掛單練習，不是策略證據。</p>
+    <p class="note">一日串聯（盲測回放，日期隱藏）：同一市場、同一天<b>全天連續</b>，08:00 台北 → 美股開盤不中斷——<b>亞盤</b> 08:00 台北→07:30 London（含午間，冬令至台北 15:30／夏令至 14:30）→ <b>歐盤</b> 07:30–11:00 London → <b>歐美重疊＋美盤前</b> 06:00–09:30 ET（結束於美股開盤，含 08:30 ET 數據公布時段），三段無縫相接、沒有跳過的時段。共 36 天（NQ/ES/XAUUSD 各 12 天，NQ/ES 2023–2026、XAUUSD 2024–2026）。市場選擇（全部／NQ／ES／XAUUSD）決定「新的一天」抽哪個市場，切換會立即換一天且不連續抽到同一天。場次池有偏誤：日期優先沿用先前場次與已快取 tick 時段，並以 1 分鐘資料的覆蓋、波動與量篩選、避開主要假日與夏令切換週，並非完全隨機抽樣；只供掛單練習，不是策略證據。XAUUSD 以 MGC（微型黃金，US$10/點）規格練習，資料為 Dukascopy XAUUSD CFD bid tick，非 CME GC/MGC 真期貨。</p>
     <h3>事件紀錄</h3>
     <div id="log"></div>
   </section>
@@ -267,7 +277,7 @@ td:first-child,th:first-child{text-align:left}
     <p class="note">FTMO Growth 50K：目標 +US$3,000、最大回撤 US$2,000、一致性 40%（僅資訊提示；日停損／日獲利預設 −400／+500，可依你的紀律調整或取消）。</p>
 
     <h3>成交假設</h3>
-    <p class="note">限價單：tick 觸及或穿過掛單價時以掛單價成交。觸價／市價／停損：以觸發 tick 價加滑價成交（MNQ 1 點、MES 0.25 點）。停利以停利價成交。無 DOM、無排隊位置、無額外點差；資料為 CFD bid tick，與 CME 期貨有基差，練習結果不代表實盤。</p>
+    <p class="note">限價單：tick 觸及或穿過掛單價時以掛單價成交。觸價／市價／停損：以觸發 tick 價加滑價成交（MNQ 1 點、MES 0.25 點、MGC 0.10 點）。停利以停利價成交。無 DOM、無排隊位置、無額外點差；資料為 CFD bid tick，與 CME 期貨有基差，練習結果不代表實盤。</p>
 
     <h3>歷史統計（本機）</h3>
     <div id="stats" class="note">尚無紀錄</div>
@@ -278,7 +288,7 @@ td:first-child,th:first-child{text-align:left}
     <table id="histTable"><thead><tr><th>場次</th><th>筆數</th><th>損益</th><th>R</th></tr></thead><tbody></tbody></table>
   </aside>
 </main>
-<script src="engine.js?v=25"></script>
-<script src="app.js?v=25"></script>
+<script src="engine.js?v=26"></script>
+<script src="app.js?v=26"></script>
 </body>
 </html>

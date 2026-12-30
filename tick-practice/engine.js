@@ -6,8 +6,24 @@
   'use strict';
   var SPECS = {
     NQ: { micro: 'MNQ', dollarPerPt: 2, slippage: 1.0, tick: 0.25 },
-    ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 }
+    ES: { micro: 'MES', dollarPerPt: 5, slippage: 0.25, tick: 0.25 },
+    XAUUSD: { micro: 'MGC', dollarPerPt: 10, slippage: 0.10, tick: 0.10 }
   };
+  /* v26 market selector: 全部/NQ/ES/XAUUSD pool filter + no immediate repeat */
+  var MARKET_FILTERS = ['all', 'NQ', 'ES', 'XAUUSD'];
+  function parseMarketPref(v) { return MARKET_FILTERS.indexOf(v) >= 0 ? v : 'all'; }
+  function marketPool(sessions, market) {
+    var m = parseMarketPref(market);
+    return (sessions || []).filter(function (x) { return m === 'all' || x.symbol === m; });
+  }
+  function pickSession(sessions, market, currentId, rnd) {
+    var pool = marketPool(sessions, market);
+    if (!pool.length) return null;
+    var cands = pool.length > 1 ? pool.filter(function (x) { return x.id !== currentId; }) : pool;
+    if (!cands.length) cands = pool;
+    var r = typeof rnd === 'function' ? rnd() : Math.random();
+    return cands[Math.min(cands.length - 1, Math.floor(r * cands.length))];
+  }
 
   /* v16 chained practice day: ONE blind day = same market, same date,
      three segments in sequence, fully continuous (asia 08:00 Taipei ->
@@ -672,7 +688,7 @@
 
   /* v8 prior-day volume profile indicator lines. Computed offline
      (build/add_prior_vp.py): prior US regular session 09:30-16:00 ET,
-     Dukascopy CFD tick volume (not CME), bin NQ 5pt / ES 1pt.
+     Dukascopy CFD tick volume (not CME), bin NQ 5pt / ES 1pt / XAUUSD 1pt.
      Indicator lines are display-only: app never passes them to
      pickGrabTarget or priceRangeForView, so they cannot be grabbed,
      dragged, deleted, or pin the auto-scale. */
@@ -1128,11 +1144,11 @@
      cursor and the current cursor, so per-frame cost is O(new ticks)
      plus a cached value-area expansion O(bins). Only ticks already
      replayed (index < cursor) are ever counted: no look-ahead.
-     Binning matches prior-day VP: bin NQ 5pt / ES 1pt grid-aligned,
+     Binning matches prior-day VP: bin NQ 5pt / ES 1pt / XAUUSD 1pt grid-aligned,
      POC = center of max-count bin (ties: lower bin), value area =
      70% expanded from POC toward the larger adjacent bin,
      VAH = top edge / VAL = bottom edge of included bins. */
-  function devVpBin(symbol) { return symbol === 'NQ' ? 5 : 1; }
+  function devVpBin(symbol) { return symbol === 'NQ' ? 5 : 1; } // ES/XAUUSD 1pt
   function createDevVp(bin) {
     return { bin: bin > 0 ? bin : 1, counts: {}, total: 0, applied: 0,
       pocIdx: null, pocCount: 0, cacheTotal: -1, cache: null };
@@ -1213,6 +1229,8 @@
 
   return {
     Sim: Sim, SPECS: SPECS, clickOrderType: clickOrderType,
+    MARKET_FILTERS: MARKET_FILTERS, parseMarketPref: parseMarketPref,
+    marketPool: marketPool, pickSession: pickSession,
     VWAP_SLOPE_MS: VWAP_SLOPE_MS, vwapPrefix: vwapPrefix,
     vwapCountAt: vwapCountAt, vwapAt: vwapAt, vwapSeries: vwapSeries,
     vwapStatus: vwapStatus, vwapStatusText: vwapStatusText,

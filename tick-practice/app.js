@@ -1,5 +1,5 @@
 'use strict';
-/* Tick replay practice app v24 (developing today VP POC/VAH/VAL,
+/* Tick replay practice app v26 (market selector 全部/NQ/ES/XAUUSD + XAUUSD pool; v25 prior-day VWAP + collapsible explanations; v24 (developing today VP POC/VAH/VAL,
    incremental tick-count proxy from 08:00 Taipei, no look-ahead;
    v23 session VWAP toggle, tick-count
    weighted, anchored 08:00 Taipei, no look-ahead; v22 trade lines decluttered: connector +
@@ -23,7 +23,7 @@
    Data: Dukascopy CFD bid ticks (not CME). Tradovate-like: prior-days candles, click chart to place trigger order
    with bracket, drag entry/SL/TP lines pre- and post-fill, pan/zoom. */
 const $ = id => document.getElementById(id);
-const VERSION = '24';
+const VERSION = '26';
 /* localStorage may throw (privacy mode / corrupt data): never block loading */
 function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 let durationMs = 14.5 * 3600 * 1000; // per chained day (Asia start -> 09:30 ET)
@@ -33,6 +33,8 @@ let sim = null, playing = false, speed = 1;
 const TF_KEY = 'tickPracticeTf';
 let tfMin = [1,5,15,60].includes(+storageGet(TF_KEY)) ? +storageGet(TF_KEY) : 5;
 let simNowMs = 0, lastFrame = null, revealed = false, sessionSaved = false;
+const MARKET_KEY = 'tickPracticeMarket';
+let marketPref = TickEngine.parseMarketPref(storageGet(MARKET_KEY));
 let orderMenu = null; // {price} frozen at open (v21 buy/sell menu)
 /* v22 trade-line tooltip: {key, x, y, pinned, tMs, price} — hover
    (desktop, follows cursor) or tap-pinned (mobile, anchored in data
@@ -389,7 +391,7 @@ async function loadSessions() {
 }
 async function newSession(meta) {
   setLoading('當日資料');
-  if (!meta) meta = sessions[Math.floor(Math.random() * sessions.length)];
+  if (!meta) meta = TickEngine.pickSession(sessions, marketPref, session && session.id);
   if (!meta || !meta.file) throw new Error('場次清單尚未載入');
   const j = await fetchJson(meta.file + '?v=' + VERSION);
   if (!j || !j.ticks || !j.symbol) throw new Error('當日資料格式不正確');
@@ -400,11 +402,11 @@ async function newSession(meta) {
   ctxCandles1m = j.context ? TickEngine.decodeContext(j.context) : [];
   ctxDays = j.ctxDays || [];
   // default bracket offsets per symbol
-  const sl = j.symbol === 'NQ' ? 10 : 2.5;
+  const sl = j.symbol === 'NQ' ? 10 : j.symbol === 'XAUUSD' ? 5 : 2.5;
   $('slPts').value = sl; $('tpPts').value = sl * 2;
   resetSim();
   const rb = $('btnRetryLoad'); if (rb) rb.style.display = 'none';
-  $('symBadge').textContent = `${j.symbol}（${j.symbol === 'NQ' ? 'MNQ' : 'MES'} 練習）· 亞盤→歐盤→歐美重疊 · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
+  $('symBadge').textContent = `${j.symbol}（${(TickEngine.SPECS[j.symbol] || {}).micro || ''} 練習）· 亞盤→歐盤→歐美重疊 · 前 ${j.ctxPriorDays || 0} 日 K 線 + ${ticks.length.toLocaleString()} ticks`;
   $('revealInfo').textContent = ''; revealed = false; sessionSaved = false;
   updateVpChips();
   logLine('新的一天（亞盤→歐盤→歐美重疊串聯，全天連續）：左邊是前幾日 K 線（可拖曳往回看），按播放從亞盤 08:00 台北開始，中午不中斷一路到最後 09:30 ET 美股開盤自動平倉。持倉與掛單跨時段保留。');
@@ -1180,6 +1182,16 @@ function bind() {
   $('btnStepTick').onclick = () => { if (cursor < ticks.length) advanceTo(ticks[cursor][0]); };
   $('btnStep10').onclick = () => advanceTo(simNowMs + 10000);
   $('btnNew').onclick = () => { newSession().catch(e => showLoadError(loadStage, e)); };
+  const applyMarket = () => document.querySelectorAll('.mkt').forEach(x =>
+    x.classList.toggle('active', x.dataset.market === marketPref));
+  applyMarket();
+  document.querySelectorAll('.mkt').forEach(b => b.onclick = () => {
+    if (b.dataset.market === marketPref && session) return;
+    marketPref = TickEngine.parseMarketPref(b.dataset.market);
+    try { localStorage.setItem(MARKET_KEY, marketPref); } catch {}
+    applyMarket();
+    newSession().catch(e => showLoadError(loadStage, e));
+  });
   $('btnRestart').onclick = () => { resetSim(); sessionSaved = false; $('revealInfo').textContent = revealed ? atob(session.reveal) : ''; };
   $('btnReveal').onclick = () => { revealed = true; $('revealInfo').textContent = atob(session.reveal); updateVpChips(); draw(); };
   updateVpChips();
